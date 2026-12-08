@@ -6,7 +6,16 @@ the subtree directory. The rest of the workspace stays out of the Overleaf repos
 
 ## Install
 
-Requires Rust 1.85 or newer and Git with the `git subtree` command available.
+olf requires Git with the `git subtree` command available.
+
+Once wheels are published on PyPI, install the CLI with Python 3.8 or newer.
+
+```sh
+python -m pip install olf
+olf --version
+```
+
+To build from source, use Rust 1.85 or newer.
 
 ```sh
 cargo install --path crates/olf --locked
@@ -72,3 +81,21 @@ merge remains in place and you can retry with `olf sync --push`.
 
 Run `just fmt-check`, `just lint`, and `just test`. To run the CLI from source,
 use `cargo run -p olf -- --help`.
+
+## PyPI releases
+
+The **Release** workflow builds and tests wheels on pull requests, manual runs,
+and pushes of tags matching `v*`. Download the wheel for your platform from the
+workflow artifacts to try it before publication.
+
+For a PyPI release, configure a [Trusted Publisher][trusted-publisher] for owner
+`binado`, repository `olf`, workflow `release.yml`, and environment `pypi`.
+Push a tag `v<VERSION>` matching the version in the root `Cargo.toml`. After
+every wheel passes its install check, the publish job uploads the wheels from
+that run to PyPI.
+
+For a TestPyPI run, configure a separate Trusted Publisher on TestPyPI for the
+`testpypi` environment and enable the `test-pypi` input when running the workflow
+manually. Manual runs build and test only by default.
+
+[trusted-publisher]: https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/
