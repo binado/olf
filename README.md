@@ -49,8 +49,12 @@ select another existing remote or to bypass a configured project ID.
 ## Existing subtrees
 
 If you imported the project with `git subtree add` using full history, start
-with `olf sync`. Subtrees imported with `git subtree add --squash` are
-unsupported.
+with `olf sync`. Git history must contain the original import commit at the
+selected path, and the remote branch must descend from the commit that import
+brought in. Renamed prefixes, squash imports, and rewritten histories that
+discard the import commit are unsupported. Git ancestry is the association
+check, so mirrors and branches descended from the same import are eligible.
+When pushing through a named Git remote, its fetch and push URLs must match.
 
 Commit local changes before syncing. If the pull conflicts, resolve and commit
 the conflict with Git, then rerun `olf sync --push`.

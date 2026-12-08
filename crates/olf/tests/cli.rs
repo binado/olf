@@ -360,3 +360,94 @@ fn reports_squash_import_limitation_before_publishing() {
     assert_eq!(git(workspace, &["rev-parse", "HEAD"]), local);
     assert_eq!(git(&repos.remote, &["rev-parse", "main"]), upstream);
 }
+
+#[test]
+fn refuses_to_publish_an_unrelated_directory() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    fs::create_dir(workspace.join("docs")).unwrap();
+    commit(workspace, "docs/internal.txt", "workspace only");
+    let local = git(workspace, &["rev-parse", "HEAD"]);
+    let remote = git(&repos.remote, &["rev-parse", "main"]);
+
+    let output = olf(workspace, &["sync", "--push", "--prefix", "docs"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("no verified full-history import for subtree 'docs'")
+    );
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), local);
+    assert_eq!(git(workspace, &["status", "--porcelain"]), "");
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), remote);
+    assert_eq!(
+        git(&repos.remote, &["ls-tree", "--name-only", "main"]),
+        "main.tex"
+    );
+}
+
+#[test]
+fn refuses_a_remote_imported_at_a_different_prefix() {
+    let repos = Repositories::new();
+    let other = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    git(&other.upstream, &["checkout", "--orphan", "independent"]);
+    commit(&other.upstream, "main.tex", "different project");
+    git(&other.upstream, &["push", "origin", "independent"]);
+    git(
+        &other.remote,
+        &["symbolic-ref", "HEAD", "refs/heads/independent"],
+    );
+    git(
+        workspace,
+        &["remote", "add", "other", other.remote.to_str().unwrap()],
+    );
+    success(&olf(workspace, &["init", "docs", "--remote", "other"]));
+    let local = git(workspace, &["rev-parse", "HEAD"]);
+    let upstream = git(&other.remote, &["rev-parse", "independent"]);
+    let refs_before = git(workspace, &["show-ref"]);
+    let fetch_head = fs::read(workspace.join(".git/FETCH_HEAD")).unwrap();
+
+    let output = olf(workspace, &["sync", "--push", "--remote", "other"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("does not descend from a verified import of subtree 'paper'")
+    );
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), local);
+    assert_eq!(git(workspace, &["show-ref"]), refs_before);
+    assert_eq!(
+        fs::read(workspace.join(".git/FETCH_HEAD")).unwrap(),
+        fetch_head
+    );
+    assert_eq!(git(workspace, &["status", "--porcelain"]), "");
+    assert_eq!(git(&other.remote, &["rev-parse", "independent"]), upstream);
+}
+
+#[test]
+fn refuses_to_push_to_a_different_url_than_the_verified_remote() {
+    let repos = Repositories::new();
+    let other = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    commit(workspace, "paper/local.tex", "only for Overleaf");
+    git(
+        workspace,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "overleaf",
+            other.remote.to_str().unwrap(),
+        ],
+    );
+    let local = git(workspace, &["rev-parse", "HEAD"]);
+    let other_tip = git(&other.remote, &["rev-parse", "main"]);
+
+    let output = olf(workspace, &["sync", "--push"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("same fetch and push URL"));
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), local);
+    assert_eq!(git(&other.remote, &["rev-parse", "main"]), other_tip);
+}

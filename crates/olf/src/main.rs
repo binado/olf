@@ -154,18 +154,78 @@ impl Git {
             )? == "tree",
             "subtree path must name a committed directory"
         );
+        let imports = self.subtree_imports(directory)?;
+        if push && !target.starts_with("https://git.overleaf.com/") {
+            let fetch_url = self.read(
+                &["remote", "get-url", "--", target],
+                "could not resolve the remote fetch URL",
+            )?;
+            let push_urls = self.read(
+                &["remote", "get-url", "--push", "--all", "--", target],
+                "could not resolve the remote push URL",
+            )?;
+            ensure!(
+                fetch_url == push_urls,
+                "sync requires the same fetch and push URL for the selected remote"
+            );
+        }
+        let advertised = self.read(
+            &[
+                "ls-remote",
+                "--exit-code",
+                "--refs",
+                "--",
+                target,
+                reference,
+            ],
+            "could not resolve the selected remote branch",
+        )?;
+        let upstream = advertised
+            .lines()
+            .find_map(|line| {
+                let (oid, name) = line.split_once('\t')?;
+                (name == reference
+                    && matches!(oid.len(), 40 | 64)
+                    && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .then_some(oid)
+            })
+            .context("remote did not advertise a commit for the selected branch")?;
+
+        // Fetch the advertised object without updating refs or FETCH_HEAD.
         self.run(
-            &["fetch", "--no-tags", "--", target, reference],
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-auto-maintenance",
+                "--no-recurse-submodules",
+                "--refmap=",
+                "--",
+                target,
+                upstream,
+            ],
             "subtree fetch failed",
         )?;
-        let upstream = self.read(
-            &["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
-            "could not resolve fetched commit",
-        )?;
-        self.read(
-            &["merge-base", "HEAD", &upstream],
-            "no shared history with the remote; squash-imported subtrees are unsupported",
-        )?;
+        let mut matches_import = false;
+        for split in imports {
+            let status = self
+                .command()
+                .args(["merge-base", "--is-ancestor", &split, upstream])
+                .status()
+                .context("could not compare subtree and upstream history")?;
+            match status.code() {
+                Some(0) => {
+                    matches_import = true;
+                    break;
+                }
+                Some(1) => {}
+                _ => anyhow::bail!("could not compare subtree and upstream history ({status})"),
+            }
+        }
+        ensure!(
+            matches_import,
+            "remote branch does not descend from a verified import of subtree '{directory}'"
+        );
         self.run(
             &[
                 "subtree",
@@ -174,14 +234,80 @@ impl Git {
                 "-m",
                 "chore: merge Overleaf",
                 "--",
-                &upstream,
+                upstream,
             ],
             "subtree pull failed",
         )?;
         if push {
-            self.publish(target, reference, &upstream, &local_tree)?;
+            self.publish(target, reference, upstream, &local_tree)?;
         }
         Ok(())
+    }
+
+    fn subtree_imports(&self, directory: &str) -> Result<Vec<String>> {
+        let marker = format!("git-subtree-dir: {directory}");
+        let candidates = self.read(
+            &[
+                "log",
+                "--merges",
+                "--format=%H",
+                "--fixed-strings",
+                &format!("--grep={marker}"),
+                "HEAD",
+            ],
+            "could not inspect subtree import history",
+        )?;
+        let mut imports = Vec::new();
+        for commit in candidates.lines() {
+            let metadata = self.read(
+                &[
+                    "show", "-s",
+                    "--format=%P%n%(trailers:key=git-subtree-dir,valueonly)%(trailers:key=git-subtree-mainline,valueonly)%(trailers:key=git-subtree-split,valueonly)",
+                    commit,
+                ],
+                "could not read subtree import metadata",
+            )?;
+            let mut fields = metadata.lines();
+            let Some((first, second)) = fields.next().and_then(|parents| parents.split_once(' '))
+            else {
+                continue;
+            };
+            if fields.next() != Some(directory)
+                || fields.next() != Some(first)
+                || fields.next() != Some(second)
+                || fields.next().is_some()
+            {
+                continue;
+            }
+
+            // A rejoin can also carry subtree trailers. A full import adds the
+            // prefix to its first parent and takes its tree from its second parent.
+            let previous = self.read(
+                &["--literal-pathspecs", "ls-tree", first, "--", directory],
+                "could not inspect the parent of the subtree import",
+            )?;
+            if !previous.is_empty() {
+                continue;
+            }
+            let trees = self.read(
+                &[
+                    "rev-parse",
+                    &format!("{commit}:{directory}"),
+                    &format!("{second}^{{tree}}"),
+                ],
+                "could not verify the subtree import tree",
+            )?;
+            if let Some((imported, source)) = trees.split_once('\n') {
+                if imported == source {
+                    imports.push(second.to_owned());
+                }
+            }
+        }
+        ensure!(
+            !imports.is_empty(),
+            "no verified full-history import for subtree '{directory}'; squash-imported subtrees are unsupported"
+        );
+        Ok(imports)
     }
 
     fn publish(
