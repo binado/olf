@@ -1,8 +1,11 @@
 mod cli;
 mod config;
+mod exclude;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
+    fs,
+    io::ErrorKind,
     path::{Component, Path, PathBuf},
     process::{Command, ExitCode},
 };
@@ -12,6 +15,43 @@ use clap::Parser;
 
 use cli::{Cli, Command as Action};
 use config::TOKEN;
+
+const EXIT_DETACHED: u8 = 3;
+const EXIT_IN_PROGRESS: u8 = 4;
+const EXIT_CONFLICT_MARKERS: u8 = 5;
+
+const CONFLICT_START: &str = r"^<{7,}( |$)";
+const CONFLICT_MID: &str = r"^={7,}[[:space:]]*$";
+const CONFLICT_END: &str = r"^>{7,}( |$)";
+
+struct ExitError {
+    code: u8,
+    message: String,
+}
+
+impl ExitError {
+    fn new(code: u8, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<anyhow::Error> for ExitError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            code: 1,
+            message: format!("{error:#}"),
+        }
+    }
+}
 
 const CREDENTIAL_KEY: &str = "credential.https://git.overleaf.com.helper";
 const CREDENTIAL_HELPER: &str = concat!(
@@ -23,13 +63,13 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("olf: {error:#}");
-            ExitCode::FAILURE
+            eprintln!("olf: {error}");
+            ExitCode::from(error.code)
         }
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli) -> Result<(), ExitError> {
     let root = repository_root()?;
     let mut git = Git { root, token: None };
     let target = config::target(&git.root, cli.project_id, cli.remote)?;
@@ -40,24 +80,38 @@ fn run(cli: Cli) -> Result<()> {
             .stdout(std::process::Stdio::null())
             .status()
             .context("could not check the Git remote")?;
-        ensure!(
-            status.success(),
-            "configure a Git remote or set project_id in olf.toml"
-        );
+        if !status.success() {
+            return Err(
+                anyhow::anyhow!("configure a Git remote or set project_id in olf.toml").into(),
+            );
+        }
     }
     git.token = config::token(&git.root)?;
-    let remote_ref = git.remote_branch(&target, cli.branch.as_deref())?;
+    let branch = cli.branch.clone();
     match cli.command {
         Action::Init { directory } => {
             let directory = subtree_directory(&directory)?;
+            git.ensure_excludes()?;
+            git.warn_tracked_artifacts(&directory)?;
+            let remote_ref = git.remote_branch(&target, branch.as_deref())?;
             let prefix = format!("--prefix={directory}");
             git.run(
                 &["subtree", "add", &prefix, "--", &target, &remote_ref],
                 "subtree add failed",
-            )
+            )?;
+            Ok(())
         }
         Action::Sync { push, prefix } => {
-            git.sync(&target, &remote_ref, &subtree_directory(&prefix)?, push)
+            let directory = subtree_directory(&prefix)?;
+            // Local repairs and refusals happen before `remote_branch`, which
+            // may contact Overleaf to resolve the default branch.
+            git.ensure_excludes()?;
+            git.require_committed_directory(&directory)?;
+            git.warn_tracked_artifacts(&directory)?;
+            git.refuse_unsafe_sync(&directory, push)?;
+            let remote_ref = git.remote_branch(&target, branch.as_deref())?;
+            git.sync(&target, &remote_ref, &directory, push)?;
+            Ok(())
         }
     }
 }
@@ -148,13 +202,7 @@ impl Git {
 
     fn sync(&self, target: &str, reference: &str, directory: &str, push: bool) -> Result<()> {
         let local_tree = format!("HEAD:{directory}");
-        ensure!(
-            self.read(
-                &["cat-file", "-t", &local_tree],
-                "subtree directory must exist in HEAD",
-            )? == "tree",
-            "subtree path must name a committed directory"
-        );
+        self.require_committed_directory(directory)?;
         let imports = self.subtree_imports(directory)?;
         if push && !target.starts_with("https://git.overleaf.com/") {
             let fetch_url = self.read(
@@ -444,18 +492,11 @@ impl Git {
         )?;
         // Record the new upstream ancestry before pushing so the next pull has a
         // common base even if the push succeeds and the process is interrupted.
-        self.run(
-            &[
-                "merge",
-                "--no-ff",
-                "-s",
-                "ours",
-                "-m",
-                "chore: record Overleaf sync",
-                &publication,
-            ],
-            "could not record the Overleaf commit in the workspace",
-        )?;
+        // `commit-tree` plus `update-ref` builds the same ours-merge `git merge`
+        // would, without a MERGE_HEAD window. A commit-msg hook or commit signing
+        // failure used to abort `git merge` after that file was written, and every
+        // later sync then failed until `git merge --abort`.
+        self.record_publication(&publication)?;
         self.run(
             &[
                 "push",
@@ -466,6 +507,275 @@ impl Git {
             ],
             "Overleaf push failed",
         )
+    }
+
+    fn record_publication(&self, publication: &str) -> Result<()> {
+        let head = self.read(&["rev-parse", "--verify", "HEAD"], "could not resolve HEAD")?;
+        let tree = self.read(
+            &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+            "could not resolve the workspace tree",
+        )?;
+        let commit = self.read(
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &head,
+                "-p",
+                publication,
+                "-m",
+                "chore: record Overleaf sync",
+            ],
+            "could not record the Overleaf commit in the workspace",
+        )?;
+        self.run(
+            &[
+                "update-ref",
+                "-m",
+                "chore: record Overleaf sync",
+                "HEAD",
+                &commit,
+                &head,
+            ],
+            "could not record the Overleaf commit in the workspace",
+        )
+    }
+
+    fn ensure_no_staged_changes(&self, directory: &str) -> Result<()> {
+        let status = self
+            .command()
+            .args(["diff-index", "--quiet", "--cached", "HEAD", "--"])
+            .status()
+            .context("could not run Git")?;
+        match status.code() {
+            Some(0) => Ok(()),
+            Some(1) => anyhow::bail!(
+                "commit staged changes before syncing, or unstage them with `git restore --staged :/`\n  {}",
+                sync_invocation(directory, true)
+            ),
+            _ => anyhow::bail!("could not compare the index to HEAD ({status})"),
+        }
+    }
+
+    fn require_committed_directory(&self, directory: &str) -> Result<()> {
+        ensure!(
+            self.read(
+                &["cat-file", "-t", &format!("HEAD:{directory}")],
+                "subtree directory must exist in HEAD",
+            )? == "tree",
+            "subtree path must name a committed directory"
+        );
+        Ok(())
+    }
+
+    fn ensure_excludes(&self) -> Result<()> {
+        let path = self.git_path("info/exclude")?;
+        let existing = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error).context("could not read .git/info/exclude"),
+        };
+        let updated = exclude::replace_block(&existing, exclude::PATTERNS);
+        if updated == existing {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).context("could not create the Git info directory")?;
+        }
+        fs::write(&path, updated).context("could not write .git/info/exclude")
+    }
+
+    fn warn_tracked_artifacts(&self, directory: &str) -> Result<()> {
+        let output = self
+            .command()
+            .args([
+                "--literal-pathspecs",
+                "-c",
+                "core.quotepath=false",
+                "ls-files",
+                "-z",
+                "--cached",
+                "--",
+                directory,
+            ])
+            .output()
+            .context("could not run Git")?;
+        ensure!(
+            output.status.success(),
+            "could not list tracked files in subtree '{directory}' ({})",
+            output.status
+        );
+        let mut artifacts = Vec::new();
+        for chunk in output.stdout.split(|byte| *byte == 0) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let path = String::from_utf8(chunk.to_vec()).context("Git output must be UTF-8")?;
+            if is_under_prefix(&path, directory) && exclude::is_latex_artifact(&path) {
+                artifacts.push(path);
+            }
+        }
+        if artifacts.is_empty() {
+            return Ok(());
+        }
+        let shown = artifacts.len().min(20);
+        eprintln!(
+            "olf: warning: LaTeX build artifacts are already tracked under '{directory}' and can still be published"
+        );
+        for path in artifacts.iter().take(shown) {
+            eprintln!("  {path}");
+        }
+        if artifacts.len() > shown {
+            eprintln!("  and {} more", artifacts.len() - shown);
+        }
+        eprintln!(
+            "hint: stop tracking them with `git rm --cached -- <path>`, then commit. .git/info/exclude does not untrack files"
+        );
+        Ok(())
+    }
+
+    fn refuse_unsafe_sync(&self, directory: &str, push: bool) -> Result<(), ExitError> {
+        if let Some(operation) = self.unfinished_operation()? {
+            let retry = sync_invocation(directory, push);
+            let message = match operation {
+                Unfinished::Merge => format!(
+                    "refusing to sync while a merge is in progress\n\
+                     hint: resolve the conflicts and commit, or run `git merge --abort`, then retry. Do not commit conflict markers\n  \
+                     git diff --name-only --diff-filter=U\n  \
+                     {retry}"
+                ),
+                Unfinished::Rebase => format!(
+                    "refusing to sync while a rebase is in progress\n\
+                     hint: finish it with `git rebase --continue`, or run `git rebase --abort`, then retry\n  \
+                     {retry}"
+                ),
+            };
+            return Err(ExitError::new(EXIT_IN_PROGRESS, message));
+        }
+
+        let conflicts = self.conflicted_files(directory)?;
+        if !conflicts.is_empty() {
+            return Err(ExitError::new(
+                EXIT_CONFLICT_MARKERS,
+                format_conflicts(directory, push, &conflicts),
+            ));
+        }
+
+        if self.head_is_detached()? {
+            return Err(ExitError::new(
+                EXIT_DETACHED,
+                format!(
+                    "refusing to sync because HEAD is detached\n\
+                     hint: check out the branch that should record the sync, then retry\n  \
+                     git switch <branch>\n  \
+                     {}",
+                    sync_invocation(directory, push)
+                ),
+            ));
+        }
+
+        // A staged change used to make `git merge -s ours` fail before MERGE_HEAD
+        // existed. Refuse it up front so `sync --push` does not publish, and does
+        // not start a subtree merge, while the index still holds unpublished work.
+        if push {
+            self.ensure_no_staged_changes(directory)?;
+        }
+        Ok(())
+    }
+
+    fn unfinished_operation(&self) -> Result<Option<Unfinished>> {
+        if self.path_exists("rebase-merge")? || self.path_exists("rebase-apply")? {
+            return Ok(Some(Unfinished::Rebase));
+        }
+        if self.path_exists("MERGE_HEAD")? {
+            return Ok(Some(Unfinished::Merge));
+        }
+        Ok(None)
+    }
+
+    fn conflicted_files(&self, directory: &str) -> Result<Vec<String>> {
+        let mut found = BTreeSet::new();
+        for source in [GrepSource::Head, GrepSource::Index, GrepSource::Worktree] {
+            for path in self.grep_conflicts(directory, source)? {
+                if is_under_prefix(&path, directory) {
+                    found.insert(path);
+                }
+            }
+        }
+        Ok(found.into_iter().collect())
+    }
+
+    fn grep_conflicts(&self, directory: &str, source: GrepSource) -> Result<Vec<String>> {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "-c",
+            "color.ui=never",
+            "grep",
+            "-I",
+            "-l",
+            "-z",
+            "--full-name",
+            "--all-match",
+            "-E",
+            "-e",
+            CONFLICT_START,
+            "-e",
+            CONFLICT_MID,
+            "-e",
+            CONFLICT_END,
+        ];
+        match source {
+            GrepSource::Head => args.extend(["HEAD", "--", directory]),
+            GrepSource::Index => args.extend(["--cached", "--", directory]),
+            GrepSource::Worktree => args.extend(["--", directory]),
+        }
+        let output = self
+            .command()
+            .args(&args)
+            .output()
+            .context("could not run Git")?;
+        match output.status.code() {
+            Some(0) => parse_grep_paths(&output.stdout, source == GrepSource::Head),
+            Some(1) => Ok(Vec::new()),
+            _ => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                anyhow::bail!(
+                    "could not scan subtree '{directory}' for conflict markers ({}): {}",
+                    output.status,
+                    stderr.trim()
+                )
+            }
+        }
+    }
+
+    fn head_is_detached(&self) -> Result<bool> {
+        let output = self
+            .command()
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .output()
+            .context("could not run Git")?;
+        match output.status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => anyhow::bail!("could not resolve HEAD ({})", output.status),
+        }
+    }
+
+    fn path_exists(&self, name: &str) -> Result<bool> {
+        Ok(self.git_path(name)?.exists())
+    }
+
+    fn git_path(&self, name: &str) -> Result<PathBuf> {
+        let value = self.read(
+            &["rev-parse", "--git-path", name],
+            "could not resolve a Git path",
+        )?;
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            Ok(path)
+        } else {
+            Ok(self.root.join(path))
+        }
     }
 
     fn read(&self, args: &[&str], failure: &str) -> Result<String> {
@@ -491,4 +801,81 @@ impl Git {
         ensure!(status.success(), "{failure} ({status})");
         Ok(())
     }
+}
+
+enum Unfinished {
+    Merge,
+    Rebase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GrepSource {
+    Head,
+    Index,
+    Worktree,
+}
+
+fn is_under_prefix(path: &str, directory: &str) -> bool {
+    path.strip_prefix(directory)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn sync_invocation(directory: &str, push: bool) -> String {
+    let mut command = String::from("olf sync");
+    if push {
+        command.push_str(" --push");
+    }
+    if directory != "paper" {
+        command.push_str(" --prefix ");
+        command.push_str(&shell_word(directory));
+    }
+    command
+}
+
+fn shell_word(value: &str) -> String {
+    if value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b',')
+    }) {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn format_conflicts(directory: &str, push: bool, paths: &[String]) -> String {
+    let mut message =
+        format!("refusing to sync because subtree '{directory}' contains conflict markers");
+    let shown = paths.len().min(20);
+    for path in paths.iter().take(shown) {
+        message.push_str("\n  ");
+        message.push_str(path);
+    }
+    if paths.len() > shown {
+        message.push_str(&format!("\n  and {} more", paths.len() - shown));
+    }
+    message
+        .push_str("\nhint: remove the <<<<<<<, =======, and >>>>>>> lines, commit, then retry\n  ");
+    message.push_str(&sync_invocation(directory, push));
+    message
+}
+
+fn parse_grep_paths(stdout: &[u8], prefixed_with_head: bool) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    for chunk in stdout.split(|byte| *byte == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8(chunk.to_vec()).context("Git output must be UTF-8")?;
+        let path = if prefixed_with_head {
+            text.strip_prefix("HEAD:")
+                .context("could not read conflict-marker paths")?
+                .to_owned()
+        } else {
+            text
+        };
+        if !path.is_empty() {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }

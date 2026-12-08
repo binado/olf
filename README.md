@@ -30,10 +30,18 @@ is the last component of the project’s Git URL.
 project_id = "1234567890abcdef12345678"
 ```
 
-Export `OVERLEAF_GIT_TOKEN` or set it in a repository-root `.env` file that Git
-ignores. An exported value takes precedence. Git supplies the token to
+Export `OVERLEAF_GIT_TOKEN` or set it in a repository-root `.env` file. An
+exported value takes precedence. Git supplies the token to
 `https://git.overleaf.com` through a process-local credential helper. With neither
 source set, Git uses its normal credential configuration.
+
+`init` and `sync` maintain a managed block in `.git/info/exclude` so Git ignores
+`.env` and LaTeX build artifacts: `*.aux`, `*.log`, `*.out`, `*.toc`, `*.lof`,
+`*.lot`, `*.fls`, `*.fdb_latexmk`, `*.synctex.gz`, `*.bbl`, `*.blg`, `*.bcf`,
+`*.run.xml`, `*.xdv`, `*.nav`, `*.snm`, and `*.vrb`. Lines outside that block are
+left alone. Exclude rules do not untrack a file that is already committed. If a
+build artifact is already tracked under the subtree, olf warns and continues;
+remove it with `git rm --cached -- <path>` and commit.
 
 From a Git worktree with an initial commit:
 
@@ -68,14 +76,43 @@ import commit are unsupported. Git ancestry is the association
 check, so mirrors and branches descended from the same import are eligible.
 When pushing through a named Git remote, its fetch and push URLs must match.
 
-Commit local changes before syncing. If the pull conflicts, resolve and commit
-the conflict with Git, then rerun `olf sync --push`.
+Commit local changes before syncing. If the pull conflicts, resolve the files
+and commit, then rerun `olf sync --push`. Do not commit conflict markers. Until
+that merge is committed or aborted with `git merge --abort`, further syncs
+refuse.
+
+`sync` checks the worktree before it contacts Overleaf, and refuses when:
+
+- HEAD is detached. Check out a branch with `git switch <branch>`. A push from
+  a detached HEAD would publish to Overleaf and leave the recording commit off
+  every branch.
+- A merge or rebase is in progress. Finish it, or abort it with
+  `git merge --abort` or `git rebase --abort`.
+- A file under the subtree contains conflict markers (`<<<<<<<`, `=======`, and
+  `>>>>>>>`) in the latest commit, the index, or the worktree. Remove the
+  markers and commit. Markers left in place are what the next `sync --push`
+  would publish.
 
 When there are changes to publish, `olf sync --push` creates one commit with the
 merged subtree contents on top of the fetched remote tip. It records that commit
-in the workspace with a merge that leaves workspace files as they were after the
-pull, then attempts a fast-forward push. If the remote rejects the push, the local
-merge remains in place and you can retry with `olf sync --push`.
+on the current branch with an ours merge (workspace files stay as they were
+after the pull), then attempts a fast-forward push. The recording commit is
+written directly, so a commit-msg hook or commit signing failure cannot leave
+`MERGE_HEAD` behind. Staged changes are refused before that commit is created;
+commit them or unstage them with `git restore --staged :/`. If the remote
+rejects the push, the recording commit stays on the branch and a later
+`olf sync --push` retries the push.
+
+## Exit codes
+
+| Code | Meaning |
+| ---: | --- |
+| 0 | Success. A warning about already-tracked artifacts may still be printed. |
+| 1 | Sync or setup failed. |
+| 2 | Invalid arguments. |
+| 3 | HEAD is detached. |
+| 4 | A merge or rebase is in progress. |
+| 5 | The subtree contains conflict markers. |
 
 ## Development
 
