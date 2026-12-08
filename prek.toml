@@ -3,16 +3,16 @@ repo = "local"
 
 [[repos.hooks]]
 id = "fmt"
-name = "Format Python sources"
+name = "Check Rust formatting"
+entry = "just fmt-check"
 language = "system"
-entry = "just fmt"
-types = ["python"]
+types = ["rust"]
 pass_filenames = false
 
 [[repos.hooks]]
 id = "lint"
-name = "Lint Python sources"
-language = "system"
+name = "Lint Rust sources"
 entry = "just lint"
-types = ["python"]
+language = "system"
+types = ["rust"]
 pass_filenames = false

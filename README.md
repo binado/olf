@@ -1,144 +1,74 @@
-# olf — Overleaf projects for agents
+# olf
 
-`olf` is a set of [Agent Skills](https://agentskills.io) that make a local git
-checkout of an [Overleaf](https://www.overleaf.com) project safe and
-convenient for coding agents (and pleasant for humans). Each skill bundles the
-small helper script it needs; there is nothing to compile or put on `PATH`.
-
-| Skill | What it teaches / ships |
-|---|---|
-| `olf-setup` | `scripts/init.py`: clone or adopt a project, rebase-on-pull, a pre-push hook guarding Overleaf's single branch, token handling |
-| `olf-build` | `scripts/build.py`: compile locally with latexmk/tectonic into `.olf/build/`, keeping each run's timestamped logs; a build-fix loop |
-| `olf-access` | `scripts/grant.py`: let an agent running in your *code* repo write the paper checkout |
-| `olf-sync` | git discipline with co-authors editing in the browser |
-| `olf-editing` | editing manners: small diffs, stable labels, no reformatting |
-
-Day-to-day `git pull` / `commit` / `push` stay plain git. Existing hooks are
-preserved, and Git hooks can be bypassed, so the guard is a convenience rather
-than a guarantee.
+Synchronize an Overleaf project as a subtree of a Git repository. `olf sync` pulls
+Overleaf changes. `olf sync --push` pulls first, then pushes committed changes under
+the subtree directory. The rest of the workspace stays out of the Overleaf repository.
 
 ## Install
 
-```sh
-npx skills add binado/olf -g   # install globally for your agents
-```
-
-The [skills CLI](https://github.com/vercel-labs/skills) lets you choose which
-agents to install for; omit `-g` to install into the current project.
-
-Requirements: [`uv`](https://docs.astral.sh/uv/) (the scripts are stdlib-only
-Python >= 3.11, so `python3 script.py` works too), `git`, and for building
-either `latexmk` (TeX Live / MacTeX, preferred because Overleaf uses it) or
-[tectonic](https://tectonic-typesetting.github.io). Linux and macOS only.
-
-## Quickstart
-
-1. On overleaf.com, create a git token: Account Settings → Git Integration.
-2. Create a workspace (outside any other git repo), or ask your agent to
-   "set up this Overleaf project" with the `olf-setup` skill:
-
-   ```sh
-   export OVERLEAF_GIT_TOKEN=<token>   # --token can be used for init.py only
-   uv run ~/.agents/skills/olf-setup/scripts/init.py \
-     --url https://www.overleaf.com/project/<id> ~/papers/dark-matter
-   ```
-
-   (The skills CLI reports where it installed the skills; adjust the path.)
-   The token is not saved. The checkout's Git credential helper reads
-   `OVERLEAF_GIT_TOKEN` from the environment when you pull or push. For Claude
-   Code sessions, add the variable to `.claude/settings.local.json` in the
-   directory where you launch Claude:
-
-   ```json
-   { "env": { "OVERLEAF_GIT_TOKEN": "<your-token>" } }
-   ```
-
-3. Work as usual:
-
-   ```sh
-   cd ~/papers/dark-matter
-   uv run <skills>/olf-build/scripts/build.py   # PDF in .olf/build/
-   git -C paper pull && git -C paper push
-   open https://www.overleaf.com/project/<id>   # the project on overleaf.com
-   ```
-
-Without a path, `init.py` reuses the current workspace or a local paper link,
-otherwise it uses `$HOME/.olf/<id>/`. This location persists across sessions
-and reboots. To make the checkout discoverable from your code repo:
+Requires Rust 1.85 or newer and Git with the `git subtree` command available.
 
 ```sh
-uv run <skills>/olf-setup/scripts/init.py --id <id> --add-symlink
+cargo install --path crates/olf --locked
 ```
 
-This creates `<cwd>/.olf/<id>` pointing to `$HOME/.olf/<id>/paper` (or the
-checkout in an explicit workspace). Existing matching links are reused;
-other existing paths are left untouched and reported as errors. The link
-is excluded from the host repo's Git status locally. It does not grant
-sandbox write access to the checkout.
+## Set up a project
 
-Already have an Overleaf clone? Run `init.py` inside it to adopt it as the
-workspace.
+Put the Overleaf project ID in `olf.toml` at the root of your Git worktree. The ID
+is the last component of the project’s Git URL.
 
-### Working on code and paper together
+```toml
+project_id = "1234567890abcdef12345678"
+```
 
-When the paper lives in its own workspace, an agent started in your code repo
-can't write it (the sandbox only allows its working directory). Either:
+Export `OVERLEAF_GIT_TOKEN` or set it in a repository-root `.env` file that Git
+ignores. An exported value takes precedence. Git supplies the token to
+`https://git.overleaf.com` through a process-local credential helper. With neither
+source set, Git uses its normal credential configuration.
+
+From a Git worktree with an initial commit:
 
 ```sh
-cd ~/code/my-analysis
-uv run <skills>/olf-access/scripts/grant.py --workspace ~/papers/dark-matter  # persistent
-claude --add-dir "$OLF_PROJECT_DIR"   # or: one session only, with the checkout path
+olf init paper
+olf sync
+olf sync --push
 ```
 
-`grant.py` adds the checkout to `permissions.additionalDirectories` and sets
-`env.OLF_PROJECT_DIR` in the repo's `.claude/settings.local.json`, and keeps
-that file out of git via `.git/info/exclude`. Run it yourself: under the
-sandbox an agent cannot edit its own `.claude` settings, which is intended.
+`init` imports the project’s history and creates a commit under a new directory.
+For another directory, pass `olf init docs/paper` and
+`olf sync --prefix docs/paper`. Paths are relative to the worktree root, including
+when you run the command from a subdirectory. olf follows the remote's advertised
+default branch, whether it is `main`, `master`, or another branch. If the remote
+does not advertise a default and has a single branch, olf uses that branch. Use
+`--branch NAME` to select a specific branch or resolve an ambiguous default.
 
-## Workspace layout
+Pass `--project-id ID` to override `olf.toml` for one invocation. With no project
+ID, olf uses the existing Git remote named `overleaf`. Pass `--remote NAME` to
+select another existing remote or to bypass a configured project ID.
 
-```
-~/papers/dark-matter/   # workspace
-  .olf/
-    config.toml         # project_id, project_dir, [build] main/compiler/engine
-    build/              # build output, never inside the checkout
-  paper/                # the Overleaf git checkout
-```
+## Existing subtrees
 
-Build and access find the workspace from `--workspace <dir-or-link>`, otherwise
-from the current directory and its ancestors (including local `.olf/<id>`
-links), then `$OLF_PROJECT_DIR`. Symlink paths are resolved before searching
-for configuration. A single local paper link is selected automatically;
-several require `--workspace .olf/<id>`. Setup can select a local link with
-`--id` or `--url`. Re-running setup repairs the workspace and preserves
-existing settings unless `--main` explicitly changes the main file.
+If you imported the project with `git subtree add` using full history, start
+with `olf sync`. Git history must contain the original import commit at the
+selected path, and the remote branch must descend from that import's source
+commit. olf follows the directory through workspace history and stops at
+removals, so re-importing under the same path supersedes the old association.
+Sync refuses ambiguous history when different imports meet at a merge.
+Renamed prefixes, squash imports, and rewritten histories that discard the
+import commit are unsupported. Git ancestry is the association
+check, so mirrors and branches descended from the same import are eligible.
+When pushing through a named Git remote, its fetch and push URLs must match.
 
-## Exit codes
+Commit local changes before syncing. If the pull conflicts, resolve and commit
+the conflict with Git, then rerun `olf sync --push`.
 
-| Code | Meaning |
-|---|---|
-| 0 | success |
-| 1 | generic error |
-| 2 | not inside an olf workspace, or invalid command-line arguments |
-| 3 | Overleaf rejected the git token (`init.py`) |
-| 4 | build failed (`build.py`) |
-| 6 | required tool (git, latexmk, tectonic) missing |
-| 7 | `init.py` target is inside a non-Overleaf git repo |
+When there are changes to publish, `olf sync --push` creates one commit with the
+merged subtree contents on top of the fetched remote tip. It records that commit
+in the workspace with a merge that leaves workspace files as they were after the
+pull, then attempts a fast-forward push. If the remote rejects the push, the local
+merge remains in place and you can retry with `olf sync --push`.
 
 ## Development
 
-```sh
-just fmt        # ruff format
-just fmt-check
-just lint       # ruff check + ty
-just test       # pytest (the real-TeX test skips without latexmk)
-```
-
-Install [just](https://github.com/casey/just) and [uv](https://docs.astral.sh/uv/).
-Skills must stay self-contained (installers copy one skill directory), so
-small helpers such as workspace discovery are intentionally duplicated per
-script instead of shared.
-
-## License
-
-Licensed under the [MIT license](https://github.com/binado/olf/blob/main/LICENSE-MIT).
+Run `just fmt-check`, `just lint`, and `just test`. To run the CLI from source,
+use `cargo run -p olf -- --help`.
