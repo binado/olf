@@ -1,7 +1,16 @@
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    after_long_help = "\
+Examples:
+  olf init paper
+  olf sync
+  olf sync --push
+  olf sync --push --prefix docs/paper"
+)]
 pub struct Cli {
     /// Overleaf Cloud project ID, overriding olf.toml
     #[arg(long, global = true, conflicts_with = "remote")]
@@ -27,7 +36,23 @@ pub enum Command {
         #[arg(default_value = "paper")]
         directory: String,
     },
-    /// Pull Overleaf changes and optionally push committed subtree changes
+    /// Pull Overleaf changes and optionally push committed subtree changes.
+    ///
+    /// Refuses to contact Overleaf when HEAD is detached, a merge or rebase is
+    /// in progress, or a file under the subtree contains conflict markers.
+    #[command(after_long_help = "\
+Examples:
+  olf sync
+  olf sync --push
+  olf sync --push --prefix docs/paper
+
+Exit codes:
+  0  success
+  1  sync or setup failed
+  2  invalid arguments
+  3  HEAD is detached
+  4  a merge or rebase is in progress
+  5  the subtree contains conflict markers")]
     Sync {
         /// Push after a successful pull
         #[arg(long)]
