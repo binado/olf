@@ -76,6 +76,7 @@ impl Preview {
         push: bool,
         incoming_diff: &str,
         outgoing_diff: &str,
+        publish_message: Option<&str>,
     ) -> String {
         let mut text = String::new();
         text.push_str(if push {
@@ -86,11 +87,21 @@ impl Preview {
         self.write_summary(&mut text);
         text.push_str("push: ");
         text.push_str(self.push_action(push));
-        text.push_str("\n\nincoming diff:\n");
+        text.push('\n');
+        if let Some(message) = publish_message {
+            text.push_str("\npublish-message:\n");
+            text.push_str(message.trim_end_matches(['\n', '\r']));
+            text.push('\n');
+        }
+        text.push_str("\nincoming diff:\n");
         push_diff(&mut text, incoming_diff);
         text.push_str("\noutgoing diff:\n");
         push_diff(&mut text, outgoing_diff);
         finish(text)
+    }
+
+    pub(crate) fn would_push(&self) -> bool {
+        self.push_action(true) == "would push"
     }
 
     fn write_summary(&self, text: &mut String) {
@@ -417,11 +428,17 @@ refusal: none",
                 last_sync = "b".repeat(40),
             )
         );
-        let dry_run = preview.dry_run_text(true, "diff --git a/main.tex b/main.tex\n", "");
+        let dry_run = preview.dry_run_text(true, "diff --git a/main.tex b/main.tex\n", "", None);
         assert!(dry_run.starts_with("dry-run: sync --push\n"));
         assert!(dry_run.contains("\npush: blocked; worktree has uncommitted changes\n"));
         assert!(dry_run.contains("\nincoming diff:\ndiff --git a/main.tex b/main.tex\n"));
+        assert!(!dry_run.contains("publish-message:"));
         assert!(dry_run.ends_with("\noutgoing diff:\n(none)"));
+        let with_message = preview.dry_run_text(true, "", "", Some("Subject\n\nolf-source: abc\n"));
+        assert!(
+            with_message
+                .contains("\npublish-message:\nSubject\n\nolf-source: abc\n\nincoming diff:\n")
+        );
         assert_eq!(preview.push_action(false), "no");
     }
 

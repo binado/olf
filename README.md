@@ -91,6 +91,7 @@ olf status
 olf sync --dry-run
 olf sync
 olf sync --push
+olf sync --push -m "Revise the methods"
 ```
 
 `init` imports the project’s history and creates a commit under a new directory.
@@ -180,10 +181,14 @@ An incoming or outgoing entry has `status` and `path`. Renames also include
 
 `olf sync --dry-run` runs the same provenance checks as `olf sync` and prints
 the summary plus unified diffs. `olf sync --push --dry-run` also reports
-whether that push would publish. Bytes in a diff that are not UTF-8 are shown
-with the Unicode replacement character. Both leave refs, `FETCH_HEAD`, the
-worktree, and the remote unchanged. Status and dry-run accept the same `--prefix`,
-`--branch`, `--remote`, and `--project-id` options as sync.
+whether that push would publish. When it would, `publish-message:` is the
+commit message, including the `olf-source:` trailer. If the pull is already
+contained in HEAD, the trailer names that commit. If the pull would create a
+merge, the trailer is `<workspace commit after the pull>` because that commit
+does not exist yet. Bytes in a diff that are not UTF-8 are shown with the
+Unicode replacement character. Both leave refs, `FETCH_HEAD`, the worktree, and
+the remote unchanged. Status and dry-run accept the same `--prefix`, `--branch`,
+`--remote`, `--project-id`, and `--message` options as sync.
 
 ```sh
 olf status
@@ -231,6 +236,44 @@ written directly, so a commit-msg hook or commit signing failure cannot leave
 commit them or unstage them with `git restore --staged :/`. If the remote
 rejects the push, the recording commit stays on the branch and a later
 `olf sync --push` retries the push.
+
+## Commit messages
+
+Pass `-m` or `--message` with `--push` to set the Overleaf commit message. Without
+it, olf writes the message from local commits that changed the subtree since the
+last sync that actually reached the remote (or since the import, if nothing has
+been published):
+
+- One such commit: its subject.
+- Several: a subject `chore: sync <prefix> (N commits)` and a bullet list of
+  subjects, oldest first. At most 20 subjects are listed; further ones are
+  reported as `- ... and N more`. Each generated line is truncated to 100
+  characters.
+- None (for example, only a merge commit changed the prefix): `chore: sync
+  <prefix> from workspace`.
+
+Commits on merged topic branches are included. Merge commits themselves are not,
+and neither are commits that already belong to the remote history. An explicit
+message is kept as written. In every case olf adds an `olf-source: <sha>` trailer
+naming the workspace commit that was published. That commit is not in the
+Overleaf repository; it is the parent recorded in the workspace.
+
+The Overleaf commit's committer is Git's committer identity and the current time.
+When the commits above share one author, that name and email are used. A single
+commit also keeps its author date; several commits by the same author are dated
+now, ignoring `GIT_AUTHOR_DATE`. Differing authors, or no usable author, leave
+the author to Git's usual identity. `--message` does not change this.
+
+The workspace commits olf creates name the subtree and the project. A project id
+is shown as `Overleaf <id>`; a Git remote is shown by its name.
+
+- Pull: `chore: merge <prefix> from <project>`
+- Recorded push: `chore: record sync of <prefix> to <project>`
+
+Those commits use Git's normal author and committer. The recorded push is what
+the next sync treats as the previous publication. It is written with
+`git commit-tree`, so a commit-msg hook or commit signing failure cannot leave
+`MERGE_HEAD` behind.
 
 ## Exit codes
 
