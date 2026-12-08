@@ -2202,7 +2202,7 @@ fn push_message_includes_commits_from_before_a_pull_and_from_merged_branches() {
     assert!(!body.contains("remote wording"));
     assert!(!body.contains("main.tex"));
     assert_eq!(
-        git(workspace, &["log", "-1", "--skip=1", "--format=%s"]),
+        git(workspace, &["log", "-1", "--format=%s", "HEAD^1"]),
         "chore: merge paper from overleaf"
     );
 }
