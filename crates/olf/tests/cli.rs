@@ -413,7 +413,7 @@ fn refuses_a_remote_imported_at_a_different_prefix() {
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("does not descend from a verified import of subtree 'paper'")
+            .contains("does not descend from the current import of subtree 'paper'")
     );
     assert_eq!(git(workspace, &["rev-parse", "HEAD"]), local);
     assert_eq!(git(workspace, &["show-ref"]), refs_before);
@@ -450,4 +450,86 @@ fn refuses_to_push_to_a_different_url_than_the_verified_remote() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("same fetch and push URL"));
     assert_eq!(git(workspace, &["rev-parse", "HEAD"]), local);
     assert_eq!(git(&other.remote, &["rev-parse", "main"]), other_tip);
+}
+
+#[test]
+fn rejects_a_stale_remote_after_reimport_at_the_same_path() {
+    let repos = Repositories::new();
+    let other = Repositories::new();
+    let workspace = &repos.workspace;
+    git(&other.upstream, &["checkout", "--orphan", "independent"]);
+    commit(&other.upstream, "main.tex", "replacement project");
+    git(&other.upstream, &["push", "origin", "independent"]);
+    git(
+        &other.remote,
+        &["symbolic-ref", "HEAD", "refs/heads/independent"],
+    );
+    git(
+        workspace,
+        &["remote", "add", "other", other.remote.to_str().unwrap()],
+    );
+
+    success(&olf(workspace, &["init"]));
+    git(workspace, &["rm", "-r", "paper"]);
+    git(workspace, &["commit", "-m", "Remove first import"]);
+    success(&olf(workspace, &["init", "--remote", "other"]));
+    commit(
+        workspace,
+        "paper/local.tex",
+        "only for the replacement project",
+    );
+    let local = git(workspace, &["rev-parse", "HEAD"]);
+    let remote_a = git(&repos.remote, &["rev-parse", "main"]);
+    let remote_b = git(&other.remote, &["rev-parse", "independent"]);
+
+    let output = olf(workspace, &["sync", "--push"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("does not descend from the current import")
+    );
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), local);
+    assert_eq!(git(workspace, &["status", "--porcelain"]), "");
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), remote_a);
+    assert_eq!(git(&other.remote, &["rev-parse", "independent"]), remote_b);
+
+    success(&olf(workspace, &["sync", "--push", "--remote", "other"]));
+    assert_eq!(
+        git(&other.remote, &["show", "independent:local.tex"]),
+        "only for the replacement project"
+    );
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), remote_a);
+}
+
+#[test]
+fn rejects_a_merge_of_distinct_imports_at_the_same_path() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    let base = git(workspace, &["rev-parse", "HEAD"]);
+    success(&olf(workspace, &["init"]));
+    repos.publish_upstream("main.tex", "upstream moved");
+
+    git(workspace, &["checkout", "-b", "other-import", &base]);
+    success(&olf(workspace, &["init"]));
+    git(workspace, &["checkout", "main"]);
+    git(
+        workspace,
+        &[
+            "merge",
+            "--no-ff",
+            "-s",
+            "ours",
+            "-m",
+            "Merge competing import",
+            "other-import",
+        ],
+    );
+    let local = git(workspace, &["rev-parse", "HEAD"]);
+    let remote = git(&repos.remote, &["rev-parse", "main"]);
+
+    let output = olf(workspace, &["sync", "--push"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ambiguous import history"));
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), local);
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), remote);
 }

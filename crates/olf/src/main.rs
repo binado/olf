@@ -2,6 +2,7 @@ mod cli;
 mod config;
 
 use std::{
+    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
     process::{Command, ExitCode},
 };
@@ -154,7 +155,7 @@ impl Git {
             )? == "tree",
             "subtree path must name a committed directory"
         );
-        let imports = self.subtree_imports(directory)?;
+        let split = self.current_subtree_import(directory)?;
         if push && !target.starts_with("https://git.overleaf.com/") {
             let fetch_url = self.read(
                 &["remote", "get-url", "--", target],
@@ -206,26 +207,18 @@ impl Git {
             ],
             "subtree fetch failed",
         )?;
-        let mut matches_import = false;
-        for split in imports {
-            let status = self
-                .command()
-                .args(["merge-base", "--is-ancestor", &split, upstream])
-                .status()
-                .context("could not compare subtree and upstream history")?;
-            match status.code() {
-                Some(0) => {
-                    matches_import = true;
-                    break;
-                }
-                Some(1) => {}
-                _ => anyhow::bail!("could not compare subtree and upstream history ({status})"),
-            }
+        let status = self
+            .command()
+            .args(["merge-base", "--is-ancestor", &split, upstream])
+            .status()
+            .context("could not compare subtree and upstream history")?;
+        match status.code() {
+            Some(0) => {}
+            Some(1) => anyhow::bail!(
+                "remote branch does not descend from the current import of subtree '{directory}'"
+            ),
+            _ => anyhow::bail!("could not compare subtree and upstream history ({status})"),
         }
-        ensure!(
-            matches_import,
-            "remote branch does not descend from a verified import of subtree '{directory}'"
-        );
         self.run(
             &[
                 "subtree",
@@ -244,7 +237,61 @@ impl Git {
         Ok(())
     }
 
-    fn subtree_imports(&self, directory: &str) -> Result<Vec<String>> {
+    fn current_subtree_import(&self, directory: &str) -> Result<String> {
+        let imports = self.subtree_imports(directory)?;
+        let mut pending = vec![self.read(&["rev-parse", "HEAD"], "could not resolve HEAD")?];
+        let mut visited = HashSet::new();
+        let mut origin = None;
+        let missing = || {
+            anyhow::anyhow!(
+                "no verified full-history import for subtree '{directory}'; squash-imported subtrees are unsupported"
+            )
+        };
+
+        while let Some(commit) = pending.pop() {
+            if !visited.insert(commit.clone()) {
+                continue;
+            }
+            if let Some(split) = imports.get(&commit) {
+                ensure!(
+                    origin.is_none(),
+                    "ambiguous import history for subtree '{directory}'"
+                );
+                origin = Some(split.clone());
+                continue;
+            }
+            let parents = self.read(
+                &["show", "-s", "--format=%P", &commit],
+                "could not read subtree ancestry",
+            )?;
+            let mut continued = false;
+            for parent in parents.split_whitespace() {
+                let entry = self.read(
+                    &[
+                        "--literal-pathspecs",
+                        "ls-tree",
+                        "--format=%(objecttype)",
+                        parent,
+                        "--",
+                        directory,
+                    ],
+                    "could not inspect subtree ancestry",
+                )?;
+                if entry == "tree" {
+                    pending.push(parent.to_owned());
+                    continued = true;
+                }
+            }
+            // Crossing a parent without this directory would allow an older,
+            // deleted import to authorize publishing the current directory.
+            if !continued {
+                return Err(missing());
+            }
+        }
+        origin.ok_or_else(missing)
+    }
+
+    fn subtree_imports(&self, directory: &str) -> Result<HashMap<String, String>> {
         let marker = format!("git-subtree-dir: {directory}");
         let candidates = self.read(
             &[
@@ -257,7 +304,7 @@ impl Git {
             ],
             "could not inspect subtree import history",
         )?;
-        let mut imports = Vec::new();
+        let mut imports = HashMap::new();
         for commit in candidates.lines() {
             let metadata = self.read(
                 &[
@@ -299,7 +346,7 @@ impl Git {
             )?;
             if let Some((imported, source)) = trees.split_once('\n') {
                 if imported == source {
-                    imports.push(second.to_owned());
+                    imports.insert(commit.to_owned(), second.to_owned());
                 }
             }
         }

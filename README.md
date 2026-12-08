@@ -50,9 +50,12 @@ select another existing remote or to bypass a configured project ID.
 
 If you imported the project with `git subtree add` using full history, start
 with `olf sync`. Git history must contain the original import commit at the
-selected path, and the remote branch must descend from the commit that import
-brought in. Renamed prefixes, squash imports, and rewritten histories that
-discard the import commit are unsupported. Git ancestry is the association
+selected path, and the remote branch must descend from that import's source
+commit. olf follows the directory through workspace history and stops at
+removals, so re-importing under the same path supersedes the old association.
+Sync refuses ambiguous history when different imports meet at a merge.
+Renamed prefixes, squash imports, and rewritten histories that discard the
+import commit are unsupported. Git ancestry is the association
 check, so mirrors and branches descended from the same import are eligible.
 When pushing through a named Git remote, its fetch and push URLs must match.
 
