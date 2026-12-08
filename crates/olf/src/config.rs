@@ -129,7 +129,15 @@ pub fn resolve(root: &Path, cli: Overrides<'_>) -> Result<Resolved> {
     })
 }
 
-pub fn ensure_can_write(source: Option<ConfigSource>, format: ConfigFormat) -> Result<()> {
+#[derive(Debug)]
+#[must_use = "the configuration is not saved until commit_prepared"]
+pub struct PreparedConfig {
+    path: PathBuf,
+    label: &'static str,
+    contents: String,
+}
+
+fn ensure_can_write(source: Option<ConfigSource>, format: ConfigFormat) -> Result<()> {
     match (format, source) {
         (ConfigFormat::Olf, Some(ConfigSource::Pyproject)) => {
             bail!(
@@ -143,7 +151,15 @@ pub fn ensure_can_write(source: Option<ConfigSource>, format: ConfigFormat) -> R
     }
 }
 
-pub fn write(root: &Path, format: ConfigFormat, resolved: &Resolved) -> Result<()> {
+/// Build the edited configuration without touching the worktree.
+///
+/// Call this before `git subtree add`. Edit failures are determined by the
+/// file alone, and applying them afterwards would leave an import in place.
+pub fn prepare_write(
+    root: &Path,
+    format: ConfigFormat,
+    resolved: &Resolved,
+) -> Result<PreparedConfig> {
     ensure_can_write(resolved.source, format)?;
     let path = config_path(root, format);
     let label = config_label(format);
@@ -157,7 +173,16 @@ pub fn write(root: &Path, format: ConfigFormat, resolved: &Resolved) -> Result<(
         .with_context(|| format!("invalid {label}"))?;
     let path_keys = config_table_path(format, resolved.project.as_deref());
     edit_at(document.as_table_mut(), &path_keys, resolved)?;
-    fs::write(&path, document.to_string()).with_context(|| format!("could not write {label}"))
+    Ok(PreparedConfig {
+        path,
+        label,
+        contents: document.to_string(),
+    })
+}
+
+pub fn commit_prepared(prepared: &PreparedConfig) -> Result<()> {
+    fs::write(&prepared.path, &prepared.contents)
+        .with_context(|| format!("could not write {}", prepared.label))
 }
 
 fn config_path(root: &Path, format: ConfigFormat) -> PathBuf {
@@ -523,10 +548,15 @@ pub fn token(root: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigFormat, ConfigSource, Overrides, project_url, resolve, subtree_directory, write,
+        ConfigFormat, ConfigSource, Overrides, commit_prepared, prepare_write, project_url,
+        resolve, subtree_directory,
     };
-    use std::fs;
+    use std::{fs, path::Path};
     use tempfile::TempDir;
+
+    fn save(root: &Path, format: ConfigFormat, resolved: &super::Resolved) {
+        commit_prepared(&prepare_write(root, format, resolved).unwrap()).unwrap();
+    }
 
     fn flags<'a>() -> Overrides<'a> {
         Overrides {
@@ -840,7 +870,7 @@ prefix = \"paper\"
         let mut cli = flags();
         cli.prefix = Some("notes");
         let resolved = resolve(root.path(), cli).unwrap();
-        write(root.path(), ConfigFormat::Pyproject, &resolved).unwrap();
+        save(root.path(), ConfigFormat::Pyproject, &resolved);
         let text = fs::read_to_string(root.path().join("pyproject.toml")).unwrap();
         assert_eq!(
             text,
@@ -883,7 +913,7 @@ prefix = \"paper\"
         cli.project = Some("paper");
         cli.branch = Some("main");
         let resolved = resolve(root.path(), cli).unwrap();
-        write(root.path(), ConfigFormat::Olf, &resolved).unwrap();
+        save(root.path(), ConfigFormat::Olf, &resolved);
         assert_eq!(
             fs::read_to_string(root.path().join("olf.toml")).unwrap(),
             "\
@@ -905,9 +935,24 @@ branch = \"main\"
         let root = TempDir::new().unwrap();
         fs::write(root.path().join("olf.toml"), "prefix = \"paper\"\n").unwrap();
         let resolved = resolve(root.path(), flags()).unwrap();
-        let error = write(root.path(), ConfigFormat::Pyproject, &resolved).unwrap_err();
+        let error = prepare_write(root.path(), ConfigFormat::Pyproject, &resolved).unwrap_err();
         assert_message(&error, "--write-config olf");
         assert!(!root.path().join("pyproject.toml").exists());
+    }
+
+    #[test]
+    fn prepare_write_rejects_an_inline_projects_table_without_editing_the_file() {
+        let root = TempDir::new().unwrap();
+        let original = "[tool.olf]\nprojects = { paper = { remote = \"overleaf\" } }\n";
+        fs::write(root.path().join("pyproject.toml"), original).unwrap();
+        let resolved = resolve(root.path(), flags()).unwrap();
+        assert_eq!(resolved.project.as_deref(), Some("paper"));
+        let error = prepare_write(root.path(), ConfigFormat::Pyproject, &resolved).unwrap_err();
+        assert_message(&error, "inline table");
+        assert_eq!(
+            fs::read_to_string(root.path().join("pyproject.toml")).unwrap(),
+            original
+        );
     }
 
     #[test]
@@ -918,7 +963,7 @@ branch = \"main\"
         cli.prefix = Some("docs/my paper");
         cli.branch = Some("main");
         let resolved = resolve(root.path(), cli).unwrap();
-        write(root.path(), ConfigFormat::Olf, &resolved).unwrap();
+        save(root.path(), ConfigFormat::Olf, &resolved);
         assert_eq!(
             fs::read_to_string(root.path().join("olf.toml")).unwrap(),
             "\

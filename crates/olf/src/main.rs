@@ -86,9 +86,10 @@ fn run(cli: Cli) -> Result<(), ExitError> {
             prefix: prefix.as_deref(),
         },
     )?;
-    if let Some(format) = write_config {
-        config::ensure_can_write(resolved.source, format)?;
-    }
+    let prepared = match write_config {
+        Some(format) => Some(config::prepare_write(&git.root, format, &resolved)?),
+        None => None,
+    };
     if !resolved.target.starts_with("https://git.overleaf.com/") {
         let status = git
             .command()
@@ -122,8 +123,8 @@ fn run(cli: Cli) -> Result<(), ExitError> {
                 ],
                 "subtree add failed",
             )?;
-            if let Some(format) = write_config {
-                config::write(&git.root, format, &resolved)?;
+            if let Some(prepared) = &prepared {
+                config::commit_prepared(prepared)?;
             }
             Ok(())
         }

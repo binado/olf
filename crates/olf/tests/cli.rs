@@ -322,6 +322,27 @@ fn refuses_when_olf_toml_and_pyproject_both_define_config() {
 }
 
 #[test]
+fn write_config_rejects_an_inline_projects_table_before_import() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    let head = git(workspace, &["rev-parse", "HEAD"]);
+    fs::write(
+        workspace.join("pyproject.toml"),
+        "[tool.olf]\nprojects = { paper = { remote = \"overleaf\" } }\n",
+    )
+    .unwrap();
+    let output = olf(workspace, &["init", "--write-config", "pyproject"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("inline table"));
+    assert!(!workspace.join("paper").exists());
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(workspace, &["status", "--porcelain"]),
+        "?? pyproject.toml"
+    );
+}
+
+#[test]
 fn write_config_preserves_pyproject_and_later_commands_use_it() {
     let repos = Repositories::new();
     let workspace = &repos.workspace;
