@@ -1,7 +1,8 @@
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 use tempfile::TempDir;
@@ -1121,7 +1122,7 @@ fn records_publication_without_leaving_a_merge_when_hooks_or_signing_would_fail(
     let hook = workspace.join(".git/hooks/commit-msg");
     fs::write(
         &hook,
-        "#!/bin/sh\nif grep -q 'record Overleaf sync' \"$1\"; then\n  echo rejected recording commit >&2\n  exit 1\nfi\n",
+        "#!/bin/sh\nif grep -q 'record sync of paper' \"$1\"; then\n  echo rejected recording commit >&2\n  exit 1\nfi\n",
     )
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1138,7 +1139,7 @@ fn records_publication_without_leaving_a_merge_when_hooks_or_signing_would_fail(
     assert_eq!(git(workspace, &["rev-parse", "HEAD^1"]), before);
     assert_eq!(
         git(workspace, &["log", "-1", "--format=%s"]),
-        "chore: record Overleaf sync"
+        "chore: record sync of paper to overleaf"
     );
     assert_eq!(
         git(workspace, &["rev-parse", "HEAD^{tree}"]),
@@ -1469,6 +1470,7 @@ fn dry_run_push_skips_publish_when_both_sides_match() {
     assert!(text.contains("outgoing:\nM\tmain.tex"));
     assert!(text.contains("would-publish: no"));
     assert!(text.contains("push: nothing to publish"));
+    assert!(!text.contains("publish-message:"));
     assert!(text.contains("conflicts: none"));
     assert_repo_unchanged(workspace, &repos.remote, &before);
 
@@ -1888,4 +1890,543 @@ prefix = \"notes\"
     let notes_text = stdout(&notes);
     assert!(notes_text.contains("target: notes"), "{notes_text}");
     assert!(notes_text.contains("prefix: notes"), "{notes_text}");
+}
+
+fn parsed_trailers(message: &str) -> String {
+    let mut child = Command::new("git")
+        .args(["interpret-trailers", "--parse"])
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(message.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    success(&output);
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+fn commit_file(
+    repo: &Path,
+    file: &str,
+    contents: &str,
+    message: &str,
+    author: Option<(&str, &str, &str)>,
+) {
+    let path = repo.join(file);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+    git(repo, &["add", "--", file]);
+    let mut command = git_command(repo);
+    command.args(["-c", "user.name=Test", "-c", "user.email=test@example.com"]);
+    if let Some((name, email, date)) = author {
+        command
+            .env("GIT_AUTHOR_NAME", name)
+            .env("GIT_AUTHOR_EMAIL", email)
+            .env("GIT_AUTHOR_DATE", date);
+    }
+    success(&command.args(["commit", "-m", message]).output().unwrap());
+}
+
+#[test]
+fn push_describes_local_prefix_commits_and_keeps_their_author() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init", "docs/my paper"]));
+    commit_file(workspace, "README.md", "notes", "Workspace note", None);
+    commit_file(
+        workspace,
+        "docs/my paper/methods.tex",
+        "methods",
+        "Add the methods section",
+        Some(("Ada", "ada@example.com", "2020-01-02T03:04:05Z")),
+    );
+    let upstream = git(&repos.remote, &["rev-parse", "main"]);
+    success(&olf(
+        workspace,
+        &["sync", "--push", "--prefix", "docs/my paper"],
+    ));
+
+    assert_eq!(git(&repos.remote, &["rev-parse", "main^"]), upstream);
+    assert_eq!(
+        git(&repos.remote, &["log", "-1", "--format=%s", "main"]),
+        "Add the methods section"
+    );
+    let body = git(&repos.remote, &["log", "-1", "--format=%B", "main"]);
+    assert!(!body.contains("Workspace note"));
+    let source = git(
+        &repos.remote,
+        &[
+            "log",
+            "-1",
+            "--format=%(trailers:key=olf-source,valueonly)",
+            "main",
+        ],
+    );
+    assert_eq!(source, git(workspace, &["rev-parse", "HEAD^1"]));
+    assert_eq!(parsed_trailers(&body), format!("olf-source: {source}"));
+    assert_eq!(
+        git(&repos.remote, &["rev-parse", "main^{tree}"]),
+        git(
+            workspace,
+            &["rev-parse", &format!("{source}:docs/my paper")]
+        )
+    );
+    assert_eq!(
+        git(&repos.remote, &["log", "-1", "--format=%an <%ae>", "main"]),
+        "Ada <ada@example.com>"
+    );
+    // `%at` is the author instant. `%aI` spells UTC as `Z` or `+00:00` depending on Git.
+    assert_eq!(
+        git(&repos.remote, &["log", "-1", "--format=%at", "main"]),
+        git(workspace, &["log", "-1", "--format=%at", "HEAD^1"])
+    );
+    assert_eq!(
+        git(&repos.remote, &["log", "-1", "--format=%cn <%ce>", "main"]),
+        "Test <test@example.com>"
+    );
+    assert_ne!(
+        git(&repos.remote, &["log", "-1", "--format=%ct", "main"]),
+        git(&repos.remote, &["log", "-1", "--format=%at", "main"])
+    );
+    assert_eq!(
+        git(workspace, &["log", "-1", "--format=%s"]),
+        "chore: record sync of docs/my paper to overleaf"
+    );
+    assert_eq!(git(workspace, &["log", "-1", "--format=%an"]), "Test");
+
+    commit_file(
+        workspace,
+        "docs/my paper/methods.tex",
+        "methods revised",
+        "Revise the methods section",
+        Some(("Ada", "ada@example.com", "2020-03-04T05:06:07Z")),
+    );
+    commit_file(
+        workspace,
+        "docs/my paper/refs.tex",
+        "refs",
+        "Update the bibliography",
+        Some(("Grace", "grace@example.com", "2020-04-05T06:07:08Z")),
+    );
+    let published = git(&repos.remote, &["rev-parse", "main"]);
+    success(&olf(
+        workspace,
+        &["sync", "--push", "--prefix", "docs/my paper"],
+    ));
+    assert_eq!(git(&repos.remote, &["rev-parse", "main^"]), published);
+    let body = git(&repos.remote, &["log", "-1", "--format=%B", "main"]);
+    assert_eq!(
+        body,
+        format!(
+            "chore: sync docs/my paper (2 commits)\n\n- Revise the methods section\n- Update the bibliography\n\nolf-source: {}",
+            git(workspace, &["rev-parse", "HEAD^1"])
+        )
+    );
+    assert_eq!(
+        git(&repos.remote, &["log", "-1", "--format=%an <%ae>", "main"]),
+        "Test <test@example.com>"
+    );
+}
+
+#[test]
+fn explicit_push_message_requires_push_and_keeps_authorship() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    commit_file(
+        workspace,
+        "paper/local.tex",
+        "local",
+        "Add the methods section",
+        Some(("Ada", "ada@example.com", "2020-01-02T03:04:05Z")),
+    );
+    let head = git(workspace, &["rev-parse", "HEAD"]);
+    let remote = git(&repos.remote, &["rev-parse", "main"]);
+
+    let missing_push = olf(workspace, &["sync", "--message", "Publish the notes"]);
+    assert!(!missing_push.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing_push.stderr).contains("--push"),
+        "stderr: {}",
+        String::from_utf8_lossy(&missing_push.stderr)
+    );
+
+    let empty = olf(workspace, &["sync", "--push", "-m", " \n"]);
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("commit message must not be empty"));
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), remote);
+
+    success(&olf(
+        workspace,
+        &[
+            "sync",
+            "--push",
+            "--message",
+            "Publish the notes\n\nReviewed-by: Grace <grace@example.com>",
+        ],
+    ));
+    assert_eq!(
+        git(&repos.remote, &["log", "-1", "--format=%B", "main"]),
+        format!(
+            "Publish the notes\n\nReviewed-by: Grace <grace@example.com>\nolf-source: {}",
+            git(workspace, &["rev-parse", "HEAD^1"])
+        )
+    );
+    assert_eq!(
+        git(&repos.remote, &["log", "-1", "--format=%an <%ae>", "main"]),
+        "Ada <ada@example.com>"
+    );
+    assert_eq!(
+        git(&repos.remote, &["log", "-1", "--format=%at", "main"]),
+        git(workspace, &["log", "-1", "--format=%at", "HEAD^1"])
+    );
+    assert_eq!(git(&repos.remote, &["rev-parse", "main^"]), remote);
+}
+
+#[test]
+fn push_message_does_not_publish_when_the_subtree_matches() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    let head = git(workspace, &["rev-parse", "HEAD"]);
+    let remote = git(&repos.remote, &["rev-parse", "main"]);
+    success(&olf(
+        workspace,
+        &["sync", "--push", "-m", "Nothing to publish"],
+    ));
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), remote);
+}
+
+#[test]
+fn shared_author_is_kept_without_an_old_or_ambient_date() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    for (file, message, date) in [
+        (
+            "paper/methods.tex",
+            "Add the methods section",
+            "2020-01-02T03:04:05Z",
+        ),
+        (
+            "paper/results.tex",
+            "Add the results section",
+            "2020-06-01T00:00:00Z",
+        ),
+    ] {
+        commit_file(
+            workspace,
+            file,
+            message,
+            message,
+            Some(("Ada", "ada@example.com", date)),
+        );
+    }
+    let mut command = olf_command(workspace);
+    command
+        .env("GIT_AUTHOR_DATE", "1999-01-01T00:00:00Z")
+        .args(["sync", "--push"]);
+    success(&command.output().unwrap());
+    assert_eq!(
+        git(&repos.remote, &["log", "-1", "--format=%an <%ae>", "main"]),
+        "Ada <ada@example.com>"
+    );
+    assert_eq!(
+        git(&repos.remote, &["log", "-1", "--format=%cn <%ce>", "main"]),
+        "Test <test@example.com>"
+    );
+    let author_time = git(&repos.remote, &["log", "-1", "--format=%at", "main"]);
+    // 1999-01-01T00:00:00Z, the ambient GIT_AUTHOR_DATE passed to olf.
+    assert_ne!(author_time, "915148800");
+    assert_ne!(
+        author_time,
+        git(workspace, &["log", "-1", "--format=%at", "HEAD^1"])
+    );
+    assert_ne!(
+        author_time,
+        git(workspace, &["log", "-1", "--format=%at", "HEAD^1^"])
+    );
+    let body = git(&repos.remote, &["log", "-1", "--format=%B", "main"]);
+    assert!(body.starts_with("chore: sync paper (2 commits)\n"));
+    assert!(body.contains("\n- Add the methods section\n- Add the results section\n"));
+}
+
+#[test]
+fn push_message_includes_commits_from_before_a_pull_and_from_merged_branches() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    git(workspace, &["checkout", "-b", "feature"]);
+    commit_file(
+        workspace,
+        "paper/feature.tex",
+        "feature",
+        "Add the feature section",
+        None,
+    );
+    git(workspace, &["checkout", "main"]);
+    commit_file(
+        workspace,
+        "paper/mainline.tex",
+        "mainline",
+        "Add the mainline note",
+        None,
+    );
+    git(
+        workspace,
+        &["merge", "--no-ff", "-m", "Merge branch feature", "feature"],
+    );
+    repos.publish_upstream("main.tex", "remote wording");
+    let upstream = git(&repos.remote, &["rev-parse", "main"]);
+    success(&olf(workspace, &["sync", "--push"]));
+
+    assert_eq!(git(&repos.remote, &["rev-parse", "main^"]), upstream);
+    let body = git(&repos.remote, &["log", "-1", "--format=%B", "main"]);
+    assert!(body.starts_with("chore: sync paper (2 commits)\n"));
+    assert!(body.contains("\n- Add the feature section\n"));
+    assert!(body.contains("\n- Add the mainline note\n"));
+    assert!(!body.contains("Merge branch feature"));
+    assert!(!body.contains("chore: merge"));
+    assert!(!body.contains("remote wording"));
+    assert!(!body.contains("main.tex"));
+    assert_eq!(
+        git(workspace, &["log", "-1", "--format=%s", "HEAD^1"]),
+        "chore: merge paper from overleaf"
+    );
+}
+
+#[test]
+fn push_message_is_bounded_to_one_linear_commit() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    let long = "A".repeat(180);
+    for index in 0..25 {
+        commit_file(
+            workspace,
+            "paper/local.tex",
+            &format!("edit {index}"),
+            &format!("{long} {index:02}"),
+            None,
+        );
+    }
+    let upstream = git(&repos.remote, &["rev-parse", "main"]);
+    success(&olf(workspace, &["sync", "--push"]));
+    assert_eq!(git(&repos.remote, &["rev-parse", "main^"]), upstream);
+    assert_eq!(
+        git(
+            &repos.remote,
+            &[
+                "rev-list",
+                "--count",
+                "--merges",
+                &format!("{upstream}..main")
+            ]
+        ),
+        "0"
+    );
+    let body = git(&repos.remote, &["log", "-1", "--format=%B", "main"]);
+    assert!(body.starts_with("chore: sync paper (25 commits)\n"));
+    assert!(body.contains("\n- ... and 5 more\n"));
+    assert!(!body.contains(&long));
+    assert!(body.lines().all(|line| line.chars().count() <= 100));
+    assert_eq!(git(&repos.remote, &["show", "main:local.tex"]), "edit 24");
+}
+
+#[test]
+fn sync_messages_name_the_prefix_and_project() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    let project = "abcdef1234567890";
+    let rewrite = format!("url.{}.insteadOf", repos.remote.display());
+    git(
+        workspace,
+        &[
+            "config",
+            &rewrite,
+            &format!("https://git.overleaf.com/{project}"),
+        ],
+    );
+    success(&olf(workspace, &["init", "--project-id", project]));
+    repos.publish_upstream("main.tex", "remote edit");
+    success(&olf(workspace, &["sync", "--project-id", project]));
+    assert_eq!(
+        git(workspace, &["log", "-1", "--format=%s"]),
+        format!("chore: merge paper from Overleaf {project}")
+    );
+    commit_file(
+        workspace,
+        "paper/local.tex",
+        "local",
+        "Add a local note",
+        None,
+    );
+    success(&olf(
+        workspace,
+        &["sync", "--push", "--project-id", project],
+    ));
+    assert_eq!(
+        git(workspace, &["log", "-1", "--format=%s"]),
+        format!("chore: record sync of paper to Overleaf {project}")
+    );
+    assert_eq!(
+        git(&repos.remote, &["log", "-1", "--format=%s", "main"]),
+        "Add a local note"
+    );
+}
+
+#[test]
+fn push_message_ignores_upstream_history_nested_under_the_same_name() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    fs::create_dir(repos.upstream.join("paper")).unwrap();
+    repos.publish_upstream("paper/appendix.tex", "initial appendix");
+    success(&olf(workspace, &["init"]));
+    commit_file(
+        workspace,
+        "paper/paper/appendix.tex",
+        "local appendix",
+        "Edit the appendix",
+        None,
+    );
+    success(&olf(workspace, &["sync", "--push"]));
+    let body = git(&repos.remote, &["log", "-1", "--format=%B", "main"]);
+    assert!(body.starts_with("Edit the appendix\n"));
+    assert!(!body.contains("paper/appendix.tex"));
+    assert!(!body.contains("initial appendix"));
+    assert_eq!(
+        git(&repos.remote, &["show", "main:paper/appendix.tex"]),
+        "local appendix"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_push_retry_keeps_unpublished_subjects() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    let hook = repos.remote.join("hooks/pre-receive");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    success(&olf(workspace, &["init"]));
+    commit_file(
+        workspace,
+        "paper/methods.tex",
+        "methods",
+        "Add the methods section",
+        None,
+    );
+    let upstream = git(&repos.remote, &["rev-parse", "main"]);
+    let output = olf(workspace, &["sync", "--push"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Overleaf push failed"));
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), upstream);
+
+    commit_file(
+        workspace,
+        "paper/results.tex",
+        "results",
+        "Add the results section",
+        None,
+    );
+    fs::remove_file(hook).unwrap();
+    success(&olf(workspace, &["sync", "--push"]));
+    assert_eq!(git(&repos.remote, &["rev-parse", "main^"]), upstream);
+    let body = git(&repos.remote, &["log", "-1", "--format=%B", "main"]);
+    assert_eq!(body.matches("Add the methods section").count(), 1);
+    assert!(body.contains("\n- Add the methods section\n"));
+    assert!(body.contains("\n- Add the results section\n"));
+    assert!(body.starts_with("chore: sync paper (2 commits)\n"));
+}
+
+#[test]
+fn dry_run_push_shows_the_publication_message() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    commit_file(
+        workspace,
+        "paper/methods.tex",
+        "methods",
+        "Add the methods section",
+        Some(("Ada", "ada@example.com", "2020-01-02T03:04:05Z")),
+    );
+    let before = repo_state(workspace, &repos.remote);
+    let head = git(workspace, &["rev-parse", "HEAD"]);
+
+    let dry_run = olf(workspace, &["sync", "--push", "--dry-run"]);
+    success(&dry_run);
+    let text = stdout(&dry_run);
+    let preview = text
+        .split_once("\npublish-message:\n")
+        .expect("publish-message")
+        .1
+        .split_once("\n\nincoming diff:\n")
+        .expect("incoming diff")
+        .0;
+    assert_eq!(
+        preview,
+        format!("Add the methods section\n\nolf-source: {head}")
+    );
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    let explicit = olf(
+        workspace,
+        &[
+            "sync",
+            "--push",
+            "--dry-run",
+            "-m",
+            "Publish the notes\n\nReviewed-by: Grace <grace@example.com>",
+        ],
+    );
+    success(&explicit);
+    let explicit_text = stdout(&explicit);
+    assert!(
+        explicit_text.contains(&format!(
+            "\npublish-message:\nPublish the notes\n\nReviewed-by: Grace <grace@example.com>\nolf-source: {head}\n"
+        )),
+        "{explicit_text}"
+    );
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    success(&olf(workspace, &["sync", "--push"]));
+    assert_eq!(
+        git(&repos.remote, &["log", "-1", "--format=%B", "main"]),
+        preview
+    );
+
+    git(&repos.upstream, &["pull", "--ff-only", "origin", "main"]);
+    repos.publish_upstream("main.tex", "remote wording");
+    commit_file(
+        workspace,
+        "paper/results.tex",
+        "results",
+        "Add the results section",
+        None,
+    );
+    let incoming = olf(workspace, &["sync", "--push", "--dry-run"]);
+    success(&incoming);
+    let incoming_text = stdout(&incoming);
+    assert!(
+        incoming_text.contains(
+            "\npublish-message:\nAdd the results section\n\nolf-source: <workspace commit after the pull>\n"
+        ),
+        "{incoming_text}"
+    );
+    assert!(!incoming_text.contains(&format!("olf-source: {head}")));
 }

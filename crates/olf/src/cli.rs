@@ -78,6 +78,7 @@ Examples:
   olf sync
   olf sync --push
   olf sync --dry-run
+  olf sync --push -m 'Revise the methods'
   olf sync --push --prefix docs/paper
 
 `status` and `--dry-run` report detached HEAD, an unfinished merge or rebase,
@@ -94,6 +95,10 @@ Exit codes:
         /// Push after a successful pull
         #[arg(long)]
         push: bool,
+
+        /// Message for the commit created on the Overleaf branch
+        #[arg(short, long, requires = "push", value_name = "MESSAGE")]
+        message: Option<String>,
 
         /// Show the merge and push without changing the repository
         #[arg(long)]

@@ -1,14 +1,15 @@
 mod cli;
 mod config;
 mod exclude;
+mod message;
 mod preview;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::PathBuf,
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, Stdio},
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -16,6 +17,7 @@ use clap::Parser;
 
 use cli::{Cli, Command as Action};
 use config::{ConfigFormat, TOKEN};
+use message::Authorship;
 use preview::{Preview, parse_merge_tree, parse_name_status, relative_to_prefix};
 
 const EXIT_DETACHED: u8 = 3;
@@ -128,7 +130,17 @@ fn run(cli: Cli) -> Result<(), ExitError> {
             }
             Ok(())
         }
-        Action::Sync { push, dry_run, .. } => {
+        Action::Sync {
+            push,
+            dry_run,
+            message,
+            ..
+        } => {
+            // Reject an empty message before any remote contact.
+            let message = match message.as_deref() {
+                Some(message) => Some(message::normalize_explicit(message)?),
+                None => None,
+            };
             // Local repairs and refusals happen before `remote_branch`, which
             // may contact Overleaf to resolve the default branch. Status and
             // dry-run report the same conditions without writing excludes or
@@ -148,6 +160,7 @@ fn run(cli: Cli) -> Result<(), ExitError> {
                 &resolved.prefix,
                 push,
                 dry_run,
+                message.as_deref(),
             )?;
             Ok(())
         }
@@ -192,6 +205,14 @@ fn repository_root() -> Result<PathBuf> {
     Ok(PathBuf::from(
         root.trim_end_matches('\n').trim_end_matches('\r'),
     ))
+}
+
+struct Publication<'a> {
+    upstream: &'a str,
+    directory: &'a str,
+    head: &'a str,
+    message: Option<&'a str>,
+    imports: &'a HashMap<String, String>,
 }
 
 struct Git {
@@ -253,25 +274,43 @@ impl Git {
         directory: &str,
         push: bool,
         dry_run: bool,
+        message: Option<&str>,
     ) -> Result<()> {
         let upstream = self.fetched_upstream(target, reference, directory, push)?;
         if dry_run {
-            return self.print_dry_run(target, reference, directory, &upstream, push);
+            return self.print_dry_run(target, reference, directory, &upstream, push, message);
         }
+        // Subjects are taken from this commit, before the pull merge advances HEAD.
+        let head = push
+            .then(|| self.read(&["rev-parse", "HEAD"], "could not resolve HEAD"))
+            .transpose()?;
+        let imports = push.then(|| self.subtree_imports(directory)).transpose()?;
         self.run(
             &[
                 "subtree",
                 "merge",
                 &format!("--prefix={directory}"),
                 "-m",
-                "chore: merge Overleaf",
+                &message::pull_message(directory, target),
                 "--",
                 &upstream,
             ],
             "subtree pull failed",
         )?;
-        if push {
-            self.publish(target, reference, &upstream, &format!("HEAD:{directory}"))?;
+        if let (Some(head), Some(imports)) = (head, imports) {
+            let local_tree = format!("HEAD:{directory}");
+            self.publish(
+                target,
+                reference,
+                &local_tree,
+                &Publication {
+                    upstream: &upstream,
+                    directory,
+                    head: &head,
+                    message,
+                    imports: &imports,
+                },
+            )?;
         }
         Ok(())
     }
@@ -294,6 +333,7 @@ impl Git {
         directory: &str,
         upstream: &str,
         push: bool,
+        message: Option<&str>,
     ) -> Result<()> {
         let preview = self.preview(target, reference, directory, upstream)?;
         let head_tree = format!("HEAD:{directory}");
@@ -305,9 +345,38 @@ impl Git {
             &["diff", "--find-renames", &preview.last_sync, &head_tree],
             "could not diff outgoing changes",
         )?;
+        let publish_message = if push && preview.would_push() {
+            let head = self.read(&["rev-parse", "HEAD"], "could not resolve HEAD")?;
+            let imports = self.subtree_imports(directory)?;
+            // A pull that is already contained in HEAD does not create a commit,
+            // so the trailer names HEAD. A pull that merges cannot name that
+            // commit yet.
+            let source = if self.is_ancestor(upstream, &head)? {
+                head.clone()
+            } else {
+                "<workspace commit after the pull>".to_owned()
+            };
+            Some(self.publication_message(
+                &Publication {
+                    upstream,
+                    directory,
+                    head: &head,
+                    message,
+                    imports: &imports,
+                },
+                &source,
+            )?)
+        } else {
+            None
+        };
         println!(
             "{}",
-            preview.dry_run_text(push, &incoming_diff, &outgoing_diff)
+            preview.dry_run_text(
+                push,
+                &incoming_diff,
+                &outgoing_diff,
+                publish_message.as_deref(),
+            )
         );
         Ok(())
     }
@@ -751,38 +820,38 @@ impl Git {
         &self,
         target: &str,
         reference: &str,
-        upstream: &str,
         local_tree: &str,
+        request: &Publication<'_>,
     ) -> Result<()> {
         let tree = self.read(
             &["rev-parse", "--verify", local_tree],
             "could not resolve the merged subtree tree",
         )?;
         let upstream_tree = self.read(
-            &["rev-parse", "--verify", &format!("{upstream}^{{tree}}")],
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("{}^{{tree}}", request.upstream),
+            ],
             "could not resolve the remote tree",
         )?;
         if tree == upstream_tree {
             return Ok(());
         }
-        let publication = self.read(
-            &[
-                "commit-tree",
-                &tree,
-                "-p",
-                upstream,
-                "-m",
-                "chore: sync from workspace",
-            ],
-            "could not create the Overleaf commit",
-        )?;
+        let source = self.read(&["rev-parse", "HEAD"], "could not resolve HEAD")?;
+        let (body, author) = self.publication_text(request, &source)?;
+        let publication =
+            self.commit_publication(&tree, request.upstream, &body, author.as_ref())?;
         // Record the new upstream ancestry before pushing so the next pull has a
         // common base even if the push succeeds and the process is interrupted.
         // `commit-tree` plus `update-ref` builds the same ours-merge `git merge`
         // would, without a MERGE_HEAD window. A commit-msg hook or commit signing
         // failure used to abort `git merge` after that file was written, and every
         // later sync then failed until `git merge --abort`.
-        self.record_publication(&publication)?;
+        self.record_publication(
+            &publication,
+            &message::record_message(request.directory, target),
+        )?;
         self.run(
             &[
                 "push",
@@ -795,7 +864,185 @@ impl Git {
         )
     }
 
-    fn record_publication(&self, publication: &str) -> Result<()> {
+    fn publication_text(
+        &self,
+        request: &Publication<'_>,
+        source: &str,
+    ) -> Result<(String, Option<Authorship>)> {
+        ensure!(
+            message::is_oid(source) || source == "<workspace commit after the pull>",
+            "could not resolve the workspace commit"
+        );
+        let commits = self.changes_since_sync(
+            request.directory,
+            request.head,
+            request.upstream,
+            request.imports,
+        )?;
+        let text = match request.message {
+            Some(message) => message.to_owned(),
+            None => message::generated_message(&commits, request.directory),
+        };
+        Ok((
+            message::append_source_trailer(&text, source),
+            message::select_author(&commits),
+        ))
+    }
+
+    fn publication_message(&self, request: &Publication<'_>, source: &str) -> Result<String> {
+        Ok(self.publication_text(request, source)?.0)
+    }
+
+    /// Latest workspace merge that already published this prefix, or the import.
+    ///
+    /// A recording merge counts only when its publication commit is contained in
+    /// the fetched remote tip. A rejected push stays in the workspace and the
+    /// commits it describes are still available for the retry.
+    fn sync_base(
+        &self,
+        directory: &str,
+        head: &str,
+        upstream: &str,
+        imports: &HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        let log = self.read(
+            &[
+                "-c",
+                "i18n.logOutputEncoding=UTF-8",
+                "log",
+                "--first-parent",
+                "--merges",
+                "--no-show-signature",
+                "--no-notes",
+                "--format=%H%x1f%P",
+                head,
+            ],
+            "could not read workspace history",
+        )?;
+        for line in log.lines() {
+            let Some((commit, parents)) = line.split_once('\u{1f}') else {
+                anyhow::bail!("could not read workspace history");
+            };
+            if imports.contains_key(commit) {
+                return Ok(Some(commit.to_owned()));
+            }
+            let parents: Vec<&str> = parents.split_whitespace().collect();
+            if let [first, second] = parents.as_slice() {
+                if self.is_ancestor(second, upstream)?
+                    && self.is_publication_parent(commit, first, second, directory, upstream)?
+                {
+                    return Ok(Some(commit.to_owned()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Local commits that changed `directory` after the previous successful sync.
+    ///
+    /// Merges are omitted: pull and recording merges are bookkeeping, and a
+    /// merged topic branch is represented by the commits on that branch. Commits
+    /// whose only parent is already on the remote are publications, not workspace
+    /// work, including when the Overleaf project itself contains this prefix.
+    fn changes_since_sync(
+        &self,
+        directory: &str,
+        head: &str,
+        upstream: &str,
+        imports: &HashMap<String, String>,
+    ) -> Result<Vec<message::HistoryCommit>> {
+        let Some(base) = self.sync_base(directory, head, upstream, imports)? else {
+            return Ok(Vec::new());
+        };
+        // `%x1e` and `%x1f` match the separators `message::parse_commit_log` expects.
+        let raw = self.read_exact(
+            &[
+                "-c",
+                "i18n.logOutputEncoding=UTF-8",
+                "--literal-pathspecs",
+                "log",
+                "--full-history",
+                "--reverse",
+                "--no-show-signature",
+                "--no-notes",
+                "-z",
+                "--format=%x1e%H%x1f%P%x1f%s%x1f%an%x1f%ae%x1f%aI",
+                &format!("{base}..{head}"),
+                "--not",
+                upstream,
+                "--",
+                directory,
+            ],
+            "could not read commits for the subtree",
+        )?;
+        let commits = message::parse_commit_log(&raw)?;
+        let upstream_commits = if commits.iter().any(|commit| commit.parents.len() == 1) {
+            self.upstream_commits(upstream)?
+        } else {
+            HashSet::new()
+        };
+        Ok(commits
+            .into_iter()
+            .filter(|commit| match commit.parents.as_slice() {
+                [parent] => !upstream_commits.contains(parent),
+                [] => true,
+                _ => false,
+            })
+            .collect())
+    }
+
+    fn upstream_commits(&self, upstream: &str) -> Result<HashSet<String>> {
+        let list = self.read(&["rev-list", upstream], "could not read the remote history")?;
+        Ok(list.lines().map(str::to_owned).collect())
+    }
+
+    fn commit_publication(
+        &self,
+        tree: &str,
+        parent: &str,
+        message: &str,
+        author: Option<&Authorship>,
+    ) -> Result<String> {
+        let mut command = self.command();
+        command.args(["commit-tree", tree, "-p", parent, "-F", "-"]);
+        if let Some(author) = author {
+            command
+                .env("GIT_AUTHOR_NAME", &author.name)
+                .env("GIT_AUTHOR_EMAIL", &author.email);
+            if let Some(date) = &author.date {
+                command.env("GIT_AUTHOR_DATE", date);
+            } else {
+                // One shared author date does not apply. Ignore an ambient
+                // GIT_AUTHOR_DATE so the publication is dated now.
+                command.env_remove("GIT_AUTHOR_DATE");
+            }
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        let mut child = command.spawn().context("could not run Git")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(message.as_bytes());
+        }
+        let output = child.wait_with_output().context("could not run Git")?;
+        ensure!(
+            output.status.success(),
+            "could not create the Overleaf commit ({})",
+            output.status
+        );
+        let oid = String::from_utf8(output.stdout)
+            .context("Git output must be UTF-8")?
+            .trim()
+            .to_owned();
+        ensure!(
+            message::is_oid(&oid),
+            "could not create the Overleaf commit"
+        );
+        Ok(oid)
+    }
+
+    fn record_publication(&self, publication: &str, message: &str) -> Result<()> {
         let head = self.read(&["rev-parse", "--verify", "HEAD"], "could not resolve HEAD")?;
         let tree = self.read(
             &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
@@ -810,19 +1057,12 @@ impl Git {
                 "-p",
                 publication,
                 "-m",
-                "chore: record Overleaf sync",
+                message,
             ],
             "could not record the Overleaf commit in the workspace",
         )?;
         self.run(
-            &[
-                "update-ref",
-                "-m",
-                "chore: record Overleaf sync",
-                "HEAD",
-                &commit,
-                &head,
-            ],
+            &["update-ref", "-m", message, "HEAD", &commit, &head],
             "could not record the Overleaf commit in the workspace",
         )
     }
