@@ -203,7 +203,6 @@ fn credential_helper_uses_env_or_dotenv_and_is_scoped_to_overleaf() {
     let repos = Repositories::new();
     let workspace = &repos.workspace;
     success(&olf(workspace, &["init"]));
-    commit(workspace, "paper/local.tex", "local");
     fs::write(
         workspace.join(".env"),
         "OVERLEAF_GIT_TOKEN='dotenv token'\n",
@@ -227,6 +226,7 @@ fi
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
 
     for (exported, expected) in [(None, "dotenv token"), (Some("env token"), "env token")] {
+        commit(workspace, "paper/local.tex", expected);
         let mut command = olf_command(workspace);
         command
             .env("EXPECTED_TOKEN", expected)
@@ -240,4 +240,123 @@ fi
         assert!(!String::from_utf8_lossy(&output.stdout).contains(expected));
         assert!(!String::from_utf8_lossy(&output.stderr).contains(expected));
     }
+}
+
+#[test]
+fn detects_master_and_respects_an_explicit_branch() {
+    let repos = Repositories::new();
+    git(&repos.remote, &["branch", "-m", "main", "master"]);
+    success(&olf(&repos.workspace, &["init"]));
+    commit(&repos.workspace, "paper/local.tex", "for master");
+    success(&olf(&repos.workspace, &["sync", "--push"]));
+    assert_eq!(
+        git(&repos.remote, &["show", "master:local.tex"]),
+        "for master"
+    );
+
+    git(&repos.remote, &["branch", "another", "master"]);
+    commit(&repos.workspace, "paper/local.tex", "for another");
+    success(&olf(
+        &repos.workspace,
+        &["sync", "--push", "--branch", "another"],
+    ));
+    assert_eq!(
+        git(&repos.remote, &["show", "another:local.tex"]),
+        "for another"
+    );
+    assert_eq!(
+        git(&repos.remote, &["show", "master:local.tex"]),
+        "for master"
+    );
+}
+
+#[test]
+fn falls_back_to_the_only_branch_when_remote_head_is_unavailable() {
+    let repos = Repositories::new();
+    git(
+        &repos.remote,
+        &["symbolic-ref", "HEAD", "refs/heads/unborn"],
+    );
+    success(&olf(&repos.workspace, &["init"]));
+    git(&repos.remote, &["branch", "another", "main"]);
+    let output = olf(&repos.workspace, &["sync"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("pass --branch"));
+    success(&olf(&repos.workspace, &["sync", "--branch", "main"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn publishes_linear_commits_on_a_remote_that_rejects_merges() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repos = Repositories::new();
+    let hook = repos.remote.join("hooks/pre-receive");
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+set -eu
+while read -r old new ref; do
+    git merge-base --is-ancestor "$old" "$new"
+    test -z "$(git rev-list --merges "$old..$new")"
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    commit(workspace, "paper/local.tex", "first local edit");
+    repos.publish_upstream("main.tex", "independent upstream edit");
+    let upstream = git(&repos.remote, &["rev-parse", "main"]);
+
+    success(&olf(workspace, &["sync", "--push"]));
+    assert_eq!(git(&repos.remote, &["rev-parse", "main^"]), upstream);
+    assert_eq!(
+        git(&repos.remote, &["show", "main:main.tex"]),
+        "independent upstream edit"
+    );
+    assert_eq!(
+        git(&repos.remote, &["show", "main:local.tex"]),
+        "first local edit"
+    );
+
+    // Editing the same file again should recognize the last publication as the base.
+    commit(workspace, "paper/local.tex", "second local edit");
+    success(&olf(workspace, &["sync", "--push"]));
+    assert_eq!(
+        git(&repos.remote, &["show", "main:local.tex"]),
+        "second local edit"
+    );
+    let published = git(&repos.remote, &["rev-parse", "main"]);
+    success(&olf(workspace, &["sync", "--push"]));
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), published);
+}
+
+#[test]
+fn reports_squash_import_limitation_before_publishing() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    git(
+        workspace,
+        &[
+            "subtree",
+            "add",
+            "--squash",
+            "--prefix=paper",
+            "overleaf",
+            "main",
+        ],
+    );
+    let local = git(workspace, &["rev-parse", "HEAD"]);
+    let upstream = git(&repos.remote, &["rev-parse", "main"]);
+    let output = olf(workspace, &["sync", "--push"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("squash-imported subtrees are unsupported")
+    );
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), local);
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), upstream);
 }

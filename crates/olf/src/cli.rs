@@ -11,9 +11,9 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub remote: Option<String>,
 
-    /// Branch in the Overleaf repository
-    #[arg(long, global = true, default_value = "main")]
-    pub branch: String,
+    /// Branch in the Overleaf repository (defaults to the remote HEAD)
+    #[arg(long, global = true)]
+    pub branch: Option<String>,
 
     #[command(subcommand)]
     pub command: Command,

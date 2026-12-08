@@ -37,8 +37,10 @@ olf sync --push
 `init` imports the project’s history and creates a commit under a new directory.
 For another directory, pass `olf init docs/paper` and
 `olf sync --prefix docs/paper`. Paths are relative to the worktree root, including
-when you run the command from a subdirectory. The default branch is `main`.
-Use `--branch` on both commands when the project uses a different branch.
+when you run the command from a subdirectory. olf follows the remote's advertised
+default branch, whether it is `main`, `master`, or another branch. If the remote
+does not advertise a default and has a single branch, olf uses that branch. Use
+`--branch NAME` to select a specific branch or resolve an ambiguous default.
 
 Pass `--project-id ID` to override `olf.toml` for one invocation. With no project
 ID, olf uses the existing Git remote named `overleaf`. Pass `--remote NAME` to
@@ -46,10 +48,18 @@ select another existing remote or to bypass a configured project ID.
 
 ## Existing subtrees
 
-If you already imported the project with `git subtree`, start with `olf sync`.
-Commit local changes before syncing. If the pull fails or conflicts, olf exits
-with an error before pushing. Resolve and commit any merge conflicts with Git,
-then rerun `olf sync --push`.
+If you imported the project with `git subtree add` using full history, start
+with `olf sync`. Subtrees imported with `git subtree add --squash` are
+unsupported.
+
+Commit local changes before syncing. If the pull conflicts, resolve and commit
+the conflict with Git, then rerun `olf sync --push`.
+
+When there are changes to publish, `olf sync --push` creates one commit with the
+merged subtree contents on top of the fetched remote tip. It records that commit
+in the workspace with a merge that leaves workspace files as they were after the
+pull, then attempts a fast-forward push. If the remote rejects the push, the local
+merge remains in place and you can retry with `olf sync --push`.
 
 ## Development
 
