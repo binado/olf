@@ -153,6 +153,231 @@ fn force_commit(repo: &Path, file: &str, contents: &str) {
 }
 
 #[test]
+fn init_and_sync_accept_prefix_as_a_flag_or_a_positional() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    let conflicting = olf(workspace, &["init", "paper", "--prefix", "notes"]);
+    assert!(!conflicting.status.success());
+    assert!(String::from_utf8_lossy(&conflicting.stderr).contains("prefix"));
+
+    success(&olf(workspace, &["init", "--prefix", "docs/my paper"]));
+    assert_eq!(
+        fs::read_to_string(workspace.join("docs/my paper/main.tex")).unwrap(),
+        "original"
+    );
+    repos.publish_upstream("main.tex", "remote edit");
+    success(&olf(workspace, &["sync", "docs/my paper"]));
+    assert_eq!(
+        fs::read_to_string(workspace.join("docs/my paper/main.tex")).unwrap(),
+        "remote edit"
+    );
+}
+
+#[test]
+fn config_prefix_and_branch_apply_when_flags_are_omitted() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    git(
+        &repos.remote,
+        &["symbolic-ref", "HEAD", "refs/heads/unborn"],
+    );
+    fs::write(
+        workspace.join("olf.toml"),
+        "prefix = \"docs/my paper\"\nbranch = \"main\"\n",
+    )
+    .unwrap();
+    success(&olf(workspace, &["init"]));
+    git(&repos.remote, &["branch", "another", "main"]);
+    repos.publish_upstream("main.tex", "from main");
+    success(&olf(workspace, &["sync"]));
+    assert_eq!(
+        fs::read_to_string(workspace.join("docs/my paper/main.tex")).unwrap(),
+        "from main"
+    );
+}
+
+#[test]
+fn pyproject_project_id_is_used_when_olf_toml_is_absent() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    fs::write(
+        workspace.join("pyproject.toml"),
+        "\
+[project]
+name = \"paper\"
+dependencies = [\"numpy\"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.olf]
+project_id = \"configured\"
+prefix = \"notes\"
+",
+    )
+    .unwrap();
+    let rewrite = format!("url.{}.insteadOf", repos.remote.display());
+    git(
+        workspace,
+        &["config", &rewrite, "https://git.overleaf.com/configured"],
+    );
+    success(&olf(workspace, &["init"]));
+    assert_eq!(
+        fs::read_to_string(workspace.join("notes/main.tex")).unwrap(),
+        "original"
+    );
+}
+
+#[test]
+fn named_projects_keep_separate_prefixes_and_remotes() {
+    let repos = Repositories::new();
+    let other = Repositories::new();
+    let workspace = &repos.workspace;
+    git(
+        workspace,
+        &["remote", "add", "other", other.remote.to_str().unwrap()],
+    );
+    fs::write(
+        workspace.join("olf.toml"),
+        "\
+[projects.notes]
+remote = \"other\"
+prefix = \"notes\"
+
+[projects.paper]
+remote = \"overleaf\"
+prefix = \"paper\"
+",
+    )
+    .unwrap();
+
+    let output = olf(workspace, &["sync"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("pass --project NAME"));
+    assert!(stderr.contains("'notes'"));
+    assert!(stderr.contains("'paper'"));
+
+    success(&olf(workspace, &["init", "--project", "paper"]));
+    success(&olf(workspace, &["init", "--project", "notes"]));
+    repos.publish_upstream("main.tex", "paper remote");
+    other.publish_upstream("main.tex", "notes remote");
+    success(&olf(workspace, &["sync", "--project", "paper"]));
+    success(&olf(workspace, &["sync", "--project", "notes"]));
+    assert_eq!(
+        fs::read_to_string(workspace.join("paper/main.tex")).unwrap(),
+        "paper remote"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("notes/main.tex")).unwrap(),
+        "notes remote"
+    );
+}
+
+#[test]
+fn rejects_a_url_project_id_and_names_a_missing_remote() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    let output = olf(
+        workspace,
+        &[
+            "init",
+            "--project-id",
+            "https://git.overleaf.com/abc123def.git",
+        ],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not a URL"));
+    assert!(stderr.contains("abc123def"));
+    assert!(!workspace.join("paper").exists());
+
+    git(workspace, &["remote", "remove", "overleaf"]);
+    let output = olf(workspace, &["sync", "--remote", "missing"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("no Git remote named 'missing'"));
+
+    let output = olf(workspace, &["init"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no Git remote named 'overleaf'"));
+}
+
+#[test]
+fn refuses_when_olf_toml_and_pyproject_both_define_config() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    fs::write(workspace.join("olf.toml"), "prefix = \"paper\"\n").unwrap();
+    fs::write(
+        workspace.join("pyproject.toml"),
+        "[project]\nname = \"paper\"\n\n[tool.olf]\nprefix = \"notes\"\n",
+    )
+    .unwrap();
+    let output = olf(workspace, &["sync"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("olf.toml"));
+    assert!(stderr.contains("pyproject.toml"));
+    assert!(stderr.contains("both define configuration"));
+}
+
+#[test]
+fn write_config_rejects_an_inline_projects_table_before_import() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    let head = git(workspace, &["rev-parse", "HEAD"]);
+    fs::write(
+        workspace.join("pyproject.toml"),
+        "[tool.olf]\nprojects = { paper = { remote = \"overleaf\" } }\n",
+    )
+    .unwrap();
+    let output = olf(workspace, &["init", "--write-config", "pyproject"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("inline table"));
+    assert!(!workspace.join("paper").exists());
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git(workspace, &["status", "--porcelain"]),
+        "?? pyproject.toml"
+    );
+}
+
+#[test]
+fn write_config_preserves_pyproject_and_later_commands_use_it() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    fs::write(workspace.join("olf.toml"), "prefix = \"paper\"\n").unwrap();
+    let blocked = olf(workspace, &["init", "other", "--write-config", "pyproject"]);
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("--write-config olf"));
+    assert!(!workspace.join("other").exists());
+    fs::remove_file(workspace.join("olf.toml")).unwrap();
+
+    let original = "\
+[project]
+name = \"paper\"
+version = \"0.1.0\"
+
+# linting
+[tool.ruff]
+line-length = 100
+";
+    fs::write(workspace.join("pyproject.toml"), original).unwrap();
+    success(&olf(
+        workspace,
+        &["init", "--prefix", "notes", "--write-config", "pyproject"],
+    ));
+    let text = fs::read_to_string(workspace.join("pyproject.toml")).unwrap();
+    assert!(text.starts_with(original), "{text}");
+    assert!(text.contains("[tool.olf]\n"));
+    assert!(text.contains("prefix = \"notes\"\n"));
+    assert!(text.contains("# linting\n"));
+    assert!(text.contains("line-length = 100\n"));
+    success(&olf(workspace, &["sync"]));
+    assert!(workspace.join("notes/main.tex").is_file());
+}
+
+#[test]
 fn init_pull_and_push_only_the_subtree_after_pulling() {
     let repos = Repositories::new();
     let workspace = &repos.workspace;
@@ -1595,4 +1820,72 @@ fn dry_run_does_not_rewrite_the_exclude_file() {
     assert!(refreshed.contains(".env\n"), "{refreshed}");
     assert!(refreshed.contains("*.bbl\n"), "{refreshed}");
     assert!(refreshed.contains("# <<< olf\n*.tmp\n"), "{refreshed}");
+}
+
+#[test]
+fn status_and_dry_run_follow_configured_prefix_project_and_remote() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    fs::write(workspace.join("olf.toml"), "prefix = \"docs/my paper\"\n").unwrap();
+    success(&olf(workspace, &["init"]));
+
+    let status = olf(workspace, &["status", "--json"]);
+    success(&status);
+    let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(json["prefix"].as_str(), Some("docs/my paper"));
+    assert_eq!(json["target"].as_str(), Some("overleaf"));
+
+    let positional = olf(workspace, &["status", "--json", "docs/my paper"]);
+    success(&positional);
+    let positional_json: serde_json::Value = serde_json::from_slice(&positional.stdout).unwrap();
+    assert_eq!(positional_json["prefix"].as_str(), Some("docs/my paper"));
+
+    let dry_run = olf(workspace, &["sync", "--dry-run"]);
+    success(&dry_run);
+    let text = stdout(&dry_run);
+    assert!(text.contains("target: overleaf"), "{text}");
+    assert!(text.contains("prefix: docs/my paper"), "{text}");
+
+    let other = Repositories::new();
+    let workspace = &other.workspace;
+    git(
+        workspace,
+        &["remote", "add", "notes", repos.remote.to_str().unwrap()],
+    );
+    fs::write(
+        workspace.join("olf.toml"),
+        "\
+[projects.paper]
+remote = \"overleaf\"
+prefix = \"paper\"
+
+[projects.notes]
+remote = \"notes\"
+prefix = \"notes\"
+",
+    )
+    .unwrap();
+    for command in [&["status"][..], &["sync", "--dry-run"][..]] {
+        let output = olf(workspace, command);
+        assert!(!output.status.success(), "{command:?}");
+        let message = stderr(&output);
+        assert!(message.contains("--project"), "{command:?}\n{message}");
+    }
+    success(&olf(workspace, &["init", "--project", "paper"]));
+    success(&olf(workspace, &["init", "--project", "notes"]));
+
+    let paper = olf(workspace, &["status", "--json", "--project", "paper"]);
+    success(&paper);
+    let paper_json: serde_json::Value = serde_json::from_slice(&paper.stdout).unwrap();
+    assert_eq!(paper_json["target"].as_str(), Some("overleaf"));
+    assert_eq!(paper_json["prefix"].as_str(), Some("paper"));
+
+    let notes = olf(
+        workspace,
+        &["sync", "--dry-run", "--project", "notes", "notes"],
+    );
+    success(&notes);
+    let notes_text = stdout(&notes);
+    assert!(notes_text.contains("target: notes"), "{notes_text}");
+    assert!(notes_text.contains("prefix: notes"), "{notes_text}");
 }

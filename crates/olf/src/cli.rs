@@ -1,4 +1,6 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::config::ConfigFormat;
 
 #[derive(Parser)]
 #[command(
@@ -8,11 +10,13 @@ use clap::{Parser, Subcommand};
 Examples:
   olf init paper
   olf sync
+  olf sync --dry-run
   olf sync --push
+  olf status
   olf sync --push --prefix docs/paper"
 )]
 pub struct Cli {
-    /// Overleaf Cloud project ID, overriding olf.toml
+    /// Overleaf project ID, overriding the config file
     #[arg(long, global = true, conflicts_with = "remote")]
     pub project_id: Option<String>,
 
@@ -20,21 +24,50 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub remote: Option<String>,
 
-    /// Branch in the Overleaf repository (defaults to the remote HEAD)
+    /// Branch in the Overleaf repository (default: configured branch, or the remote HEAD)
     #[arg(long, global = true)]
     pub branch: Option<String>,
 
+    /// Project from the config [projects] table
+    #[arg(long, global = true, value_name = "NAME")]
+    pub project: Option<String>,
+
     #[command(subcommand)]
     pub command: Command,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum WriteConfig {
+    /// olf.toml
+    Olf,
+    /// [tool.olf] in pyproject.toml
+    Pyproject,
+}
+
+impl From<WriteConfig> for ConfigFormat {
+    fn from(value: WriteConfig) -> Self {
+        match value {
+            WriteConfig::Olf => Self::Olf,
+            WriteConfig::Pyproject => Self::Pyproject,
+        }
+    }
 }
 
 #[derive(Subcommand)]
 pub enum Command {
     /// Import an Overleaf project into a new subtree
     Init {
-        /// Subtree path relative to the repository root
-        #[arg(default_value = "paper")]
-        directory: String,
+        /// Record the project settings used for this import
+        #[arg(long, value_name = "FORMAT")]
+        write_config: Option<WriteConfig>,
+
+        /// Subtree path relative to the repository root (default: configured prefix, or paper)
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<String>,
+
+        /// Subtree path relative to the repository root (same as --prefix)
+        #[arg(value_name = "PREFIX", conflicts_with = "prefix")]
+        directory: Option<String>,
     },
     /// Pull Overleaf changes and optionally push committed subtree changes.
     ///
@@ -66,15 +99,23 @@ Exit codes:
         #[arg(long)]
         dry_run: bool,
 
-        /// Subtree path relative to the repository root
-        #[arg(long, default_value = "paper")]
-        prefix: String,
+        /// Subtree path relative to the repository root (default: configured prefix, or paper)
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<String>,
+
+        /// Subtree path relative to the repository root (same as --prefix)
+        #[arg(value_name = "PREFIX", conflicts_with = "prefix")]
+        directory: Option<String>,
     },
     /// Report incoming and outgoing subtree changes
     Status {
-        /// Subtree path relative to the repository root
-        #[arg(long, default_value = "paper")]
-        prefix: String,
+        /// Subtree path relative to the repository root (default: configured prefix, or paper)
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<String>,
+
+        /// Subtree path relative to the repository root (same as --prefix)
+        #[arg(value_name = "PREFIX", conflicts_with = "prefix")]
+        directory: Option<String>,
 
         /// Print the report as JSON
         #[arg(long)]
