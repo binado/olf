@@ -92,8 +92,52 @@ fn success(output: &Output) {
     );
 }
 
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+struct RepoState {
+    head: String,
+    refs: String,
+    porcelain: String,
+    fetch_head: Option<Vec<u8>>,
+    remote: String,
+}
+
+fn repo_state(workspace: &Path, remote: &Path) -> RepoState {
+    RepoState {
+        head: git(workspace, &["rev-parse", "HEAD"]),
+        refs: git(workspace, &["show-ref"]),
+        porcelain: git(workspace, &["status", "--porcelain"]),
+        fetch_head: fs::read(workspace.join(".git/FETCH_HEAD")).ok(),
+        remote: git(remote, &["rev-parse", "main"]),
+    }
+}
+
+fn assert_repo_unchanged(workspace: &Path, remote: &Path, before: &RepoState) {
+    let after = repo_state(workspace, remote);
+    assert_eq!(after.head, before.head, "HEAD changed");
+    assert_eq!(after.refs, before.refs, "refs changed");
+    assert_eq!(after.porcelain, before.porcelain, "worktree changed");
+    assert_eq!(after.fetch_head, before.fetch_head, "FETCH_HEAD changed");
+    assert_eq!(after.remote, before.remote, "remote changed");
+    assert!(!workspace.join(".git/MERGE_HEAD").exists());
+}
+
 fn commit(repo: &Path, file: &str, contents: &str) {
-    fs::write(repo.join(file), contents).unwrap();
+    commit_bytes(repo, file, contents.as_bytes());
+}
+
+fn commit_bytes(repo: &Path, file: &str, contents: &[u8]) {
+    let path = repo.join(file);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
     git(repo, &["add", "--", file]);
     git(repo, &["commit", "-m", file]);
 }
@@ -602,10 +646,6 @@ fn retries_a_rejected_push_with_a_same_name_upstream_directory() {
     success(&olf(workspace, &["sync"]));
 }
 
-fn stderr(output: &Output) -> String {
-    String::from_utf8(output.stderr.clone()).unwrap()
-}
-
 fn break_remote(workspace: &Path) {
     git(
         workspace,
@@ -1001,4 +1041,558 @@ fn warns_when_latex_artifacts_are_already_tracked() {
     let again = olf(workspace, &["sync"]);
     success(&again);
     assert!(stderr(&again).contains("paper/main.aux"));
+}
+
+#[test]
+fn status_and_dry_run_report_changes_without_writing() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    let nested = workspace.join("nested");
+    fs::create_dir(&nested).unwrap();
+    success(&olf(&nested, &["init", "docs/my paper"]));
+    fs::write(workspace.join("untracked.tmp"), "ignored").unwrap();
+
+    let clean = olf(&nested, &["status", "--json", "--prefix", "docs/my paper"]);
+    success(&clean);
+    let clean_json: serde_json::Value = serde_json::from_slice(&clean.stdout).unwrap();
+    assert_eq!(clean_json["target"].as_str(), Some("overleaf"));
+    assert_eq!(clean_json["prefix"].as_str(), Some("docs/my paper"));
+    assert_eq!(clean_json["branch"].as_str(), Some("refs/heads/main"));
+    assert_eq!(clean_json["incoming_commits"].as_u64(), Some(0));
+    assert!(clean_json["incoming"].as_array().unwrap().is_empty());
+    assert!(clean_json["outgoing"].as_array().unwrap().is_empty());
+    assert_eq!(clean_json["would_conflict"].as_bool(), Some(false));
+    assert_eq!(clean_json["would_publish"].as_bool(), Some(false));
+    assert_eq!(clean_json["worktree_dirty"].as_bool(), Some(false));
+    assert_eq!(clean_json["detached_head"].as_bool(), Some(false));
+    assert!(clean_json["unfinished"].is_null());
+    assert!(
+        clean_json["conflict_markers"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(clean_json["staged_changes"].as_bool(), Some(false));
+    assert!(clean_json["refusal"].is_null());
+    assert_eq!(
+        clean_json["upstream"].as_str(),
+        clean_json["last_sync"].as_str()
+    );
+    fs::remove_file(workspace.join("untracked.tmp")).unwrap();
+
+    fs::write(workspace.join("README.md"), "dirty readme").unwrap();
+    let dirty = olf(workspace, &["status", "--prefix", "docs/my paper"]);
+    success(&dirty);
+    let dirty_text = stdout(&dirty);
+    assert!(dirty_text.contains("worktree: dirty"));
+    assert!(dirty_text.contains("outgoing: none"));
+    git(workspace, &["checkout", "--", "README.md"]);
+
+    let imported = git(&repos.remote, &["rev-parse", "main"]);
+    commit(
+        workspace,
+        "docs/my paper/notes.tex",
+        "notes from the workspace",
+    );
+    repos.publish_upstream("main.tex", "first remote change");
+    repos.publish_upstream("main.tex", "second remote change");
+    let upstream = git(&repos.remote, &["rev-parse", "main"]);
+    let before = repo_state(workspace, &repos.remote);
+
+    let status = olf(&nested, &["status", "--prefix", "docs/my paper"]);
+    success(&status);
+    let text = stdout(&status);
+    assert!(text.contains("incoming-commits: 2"));
+    assert!(text.contains("incoming:\nM\tmain.tex"));
+    assert!(text.contains("outgoing:\nA\tnotes.tex"));
+    assert!(text.contains("conflicts: none"));
+    assert!(text.contains("would-publish: yes"));
+    assert!(text.contains("worktree: clean"));
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    let json_output = olf(
+        workspace,
+        &["status", "--json", "--prefix", "docs/my paper"],
+    );
+    success(&json_output);
+    let value: serde_json::Value = serde_json::from_slice(&json_output.stdout).unwrap();
+    assert_eq!(value["last_sync"].as_str(), Some(imported.as_str()));
+    assert_eq!(value["upstream"].as_str(), Some(upstream.as_str()));
+    assert_eq!(value["incoming_commits"].as_u64(), Some(2));
+    assert_eq!(value["incoming"][0]["status"].as_str(), Some("M"));
+    assert_eq!(value["incoming"][0]["path"].as_str(), Some("main.tex"));
+    assert!(value["incoming"][0].get("previous_path").is_none());
+    assert_eq!(value["outgoing"][0]["status"].as_str(), Some("A"));
+    assert_eq!(value["outgoing"][0]["path"].as_str(), Some("notes.tex"));
+    assert_eq!(value["would_conflict"].as_bool(), Some(false));
+    assert_eq!(value["would_publish"].as_bool(), Some(true));
+    assert!(value["conflict_files"].as_array().unwrap().is_empty());
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    let dry_run = olf(
+        workspace,
+        &["sync", "--dry-run", "--prefix", "docs/my paper"],
+    );
+    success(&dry_run);
+    let dry_text = stdout(&dry_run);
+    assert!(dry_text.starts_with("dry-run: sync\n"));
+    assert!(dry_text.contains("\npush: no\n"));
+    assert!(dry_text.contains("incoming diff:\n"));
+    assert!(dry_text.contains("+second remote change"));
+    assert!(dry_text.contains("outgoing diff:\n"));
+    assert!(dry_text.contains("+notes from the workspace"));
+    assert!(!dry_text.contains("push: would push"));
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    let dry_push = olf(
+        &nested,
+        &["sync", "--push", "--dry-run", "--prefix", "docs/my paper"],
+    );
+    success(&dry_push);
+    let push_text = stdout(&dry_push);
+    assert!(push_text.starts_with("dry-run: sync --push\n"));
+    assert!(push_text.contains("\npush: would push\n"));
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    success(&olf(
+        workspace,
+        &["sync", "--push", "--prefix", "docs/my paper"],
+    ));
+    assert_eq!(
+        git(&repos.remote, &["show", "main:main.tex"]),
+        "second remote change"
+    );
+    assert_eq!(
+        git(&repos.remote, &["show", "main:notes.tex"]),
+        "notes from the workspace"
+    );
+}
+
+#[test]
+fn dry_run_prints_diffs_that_contain_non_utf8_bytes() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    commit_bytes(workspace, "paper/refs.bib", b"author = {Caf\xe9}\n");
+    commit_bytes(&repos.upstream, "notes.tex", b"Section \\'{\xe9}\n");
+    git(&repos.upstream, &["push", "origin", "main"]);
+    let before = repo_state(workspace, &repos.remote);
+
+    for args in [
+        &["sync", "--dry-run"][..],
+        &["sync", "--push", "--dry-run"][..],
+    ] {
+        let output = olf(workspace, args);
+        success(&output);
+        let text = stdout(&output);
+        assert!(text.contains("diff --git a/refs.bib"));
+        assert!(text.contains("author = {Caf"));
+        assert!(text.contains("diff --git a/notes.tex"));
+        assert!(text.contains("Section"));
+        assert!(!stderr(&output).contains("Git output must be UTF-8"));
+        assert_repo_unchanged(workspace, &repos.remote, &before);
+    }
+}
+
+#[test]
+fn status_reports_a_merge_conflict_without_writing() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    commit(workspace, "paper/main.tex", "local main");
+    repos.publish_upstream("main.tex", "remote main");
+    let before = repo_state(workspace, &repos.remote);
+
+    let output = olf(workspace, &["status", "--json"]);
+    success(&output);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["would_conflict"].as_bool(), Some(true));
+    assert_eq!(value["would_publish"].as_bool(), Some(false));
+    assert_eq!(value["conflict_files"][0].as_str(), Some("main.tex"));
+    assert_eq!(value["incoming"][0]["path"].as_str(), Some("main.tex"));
+    assert_eq!(value["outgoing"][0]["path"].as_str(), Some("main.tex"));
+    assert_eq!(
+        fs::read_to_string(workspace.join("paper/main.tex")).unwrap(),
+        "local main"
+    );
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    let dry_run = olf(workspace, &["sync", "--push", "--dry-run"]);
+    success(&dry_run);
+    assert!(stdout(&dry_run).contains("push: blocked; the merge would conflict"));
+    assert!(!stdout(&dry_run).contains("<<<<<<<"));
+    assert_eq!(
+        fs::read_to_string(workspace.join("paper/main.tex")).unwrap(),
+        "local main"
+    );
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+}
+
+#[test]
+fn dry_run_push_skips_publish_when_both_sides_match() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    commit(workspace, "paper/main.tex", "same text");
+    repos.publish_upstream("main.tex", "same text");
+    let before = repo_state(workspace, &repos.remote);
+
+    let dry_run = olf(workspace, &["sync", "--push", "--dry-run"]);
+    success(&dry_run);
+    let text = stdout(&dry_run);
+    assert!(text.contains("incoming:\nM\tmain.tex"));
+    assert!(text.contains("outgoing:\nM\tmain.tex"));
+    assert!(text.contains("would-publish: no"));
+    assert!(text.contains("push: nothing to publish"));
+    assert!(text.contains("conflicts: none"));
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    success(&olf(workspace, &["sync", "--push"]));
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), before.remote);
+    assert_eq!(git(&repos.remote, &["show", "main:main.tex"]), "same text");
+}
+
+#[test]
+fn status_uses_the_published_commit_as_the_last_sync() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    commit(workspace, "paper/local.tex", "local");
+    success(&olf(workspace, &["sync", "--push"]));
+    let published = git(&repos.remote, &["rev-parse", "main"]);
+
+    git(&repos.upstream, &["fetch", "origin"]);
+    git(&repos.upstream, &["reset", "--hard", "origin/main"]);
+    repos.publish_upstream("main.tex", "edited on overleaf");
+    let upstream = git(&repos.remote, &["rev-parse", "main"]);
+    let before = repo_state(workspace, &repos.remote);
+
+    let output = olf(workspace, &["status", "--json"]);
+    success(&output);
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["last_sync"].as_str(), Some(published.as_str()));
+    assert_eq!(value["upstream"].as_str(), Some(upstream.as_str()));
+    assert_eq!(value["incoming_commits"].as_u64(), Some(1));
+    assert_eq!(value["incoming"][0]["path"].as_str(), Some("main.tex"));
+    assert!(value["outgoing"].as_array().unwrap().is_empty());
+    assert_eq!(value["would_publish"].as_bool(), Some(false));
+    assert_eq!(value["would_conflict"].as_bool(), Some(false));
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    commit(workspace, "paper/local.tex", "more local");
+    let again = olf(workspace, &["status", "--json"]);
+    success(&again);
+    let again: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again["incoming"][0]["path"].as_str(), Some("main.tex"));
+    assert_eq!(again["outgoing"][0]["path"].as_str(), Some("local.tex"));
+    assert_eq!(again["would_publish"].as_bool(), Some(true));
+    assert_eq!(again["would_conflict"].as_bool(), Some(false));
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), upstream);
+}
+
+#[test]
+fn status_fails_before_fetch_when_the_subtree_is_missing() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    let head = git(workspace, &["rev-parse", "HEAD"]);
+    assert!(!workspace.join(".git/FETCH_HEAD").exists());
+
+    let output = olf(workspace, &["status"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("subtree directory must exist in HEAD"));
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), head);
+    assert!(!workspace.join(".git/FETCH_HEAD").exists());
+    assert_eq!(git(workspace, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn dry_run_reuses_provenance_checks_without_writing() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    git(
+        workspace,
+        &[
+            "subtree",
+            "add",
+            "--squash",
+            "--prefix=paper",
+            "overleaf",
+            "main",
+        ],
+    );
+    let before = repo_state(workspace, &repos.remote);
+    for args in [
+        &["status"][..],
+        &["sync", "--dry-run"][..],
+        &["sync", "--push", "--dry-run"][..],
+    ] {
+        let output = olf(workspace, args);
+        assert!(!output.status.success(), "{}", stdout(&output));
+        assert!(stderr(&output).contains("squash-imported subtrees are unsupported"));
+        assert_repo_unchanged(workspace, &repos.remote, &before);
+    }
+
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    fs::create_dir(workspace.join("docs")).unwrap();
+    commit(workspace, "docs/internal.txt", "workspace only");
+    let before = repo_state(workspace, &repos.remote);
+    for args in [
+        &["status", "--prefix", "docs"][..],
+        &["sync", "--dry-run", "--prefix", "docs"][..],
+    ] {
+        let output = olf(workspace, args);
+        assert!(!output.status.success(), "{}", stdout(&output));
+        assert!(stderr(&output).contains("no verified full-history import for subtree 'docs'"));
+        assert_repo_unchanged(workspace, &repos.remote, &before);
+    }
+
+    let other = Repositories::new();
+    git(
+        workspace,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "overleaf",
+            other.remote.to_str().unwrap(),
+        ],
+    );
+    commit(workspace, "paper/local.tex", "only for Overleaf");
+    let before = repo_state(workspace, &repos.remote);
+    let other_tip = git(&other.remote, &["rev-parse", "main"]);
+    let preview = olf(workspace, &["sync", "--dry-run"]);
+    success(&preview);
+    assert!(stdout(&preview).contains("outgoing:\nA\tlocal.tex"));
+    assert!(stdout(&preview).contains("\npush: no\n"));
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+    assert_eq!(git(&other.remote, &["rev-parse", "main"]), other_tip);
+
+    let output = olf(workspace, &["sync", "--push", "--dry-run"]);
+    assert!(!output.status.success(), "{}", stdout(&output));
+    assert!(stderr(&output).contains("same fetch and push URL"));
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+    assert_eq!(git(&other.remote, &["rev-parse", "main"]), other_tip);
+    assert!(!stdout(&output).contains("local.tex"));
+}
+
+#[test]
+fn status_and_dry_run_report_a_detached_head_without_refusing() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    git(workspace, &["checkout", "--detach"]);
+    let before = repo_state(workspace, &repos.remote);
+
+    let status = olf(workspace, &["status", "--json"]);
+    success(&status);
+    let value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(value["detached_head"].as_bool(), Some(true));
+    assert!(value["unfinished"].is_null());
+    assert_eq!(value["refusal"].as_str(), Some("detached HEAD"));
+    assert_eq!(value["staged_changes"].as_bool(), Some(false));
+
+    let dry_run = olf(workspace, &["sync", "--push", "--dry-run"]);
+    success(&dry_run);
+    let text = stdout(&dry_run);
+    assert!(text.contains("detached-head: yes"), "{text}");
+    assert!(text.contains("refusal: detached HEAD"), "{text}");
+    assert!(
+        text.contains("\npush: blocked; HEAD is detached\n"),
+        "{text}"
+    );
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    let refused = olf(workspace, &["sync"]);
+    assert_eq!(refused.status.code(), Some(3), "{}", stderr(&refused));
+    assert!(stderr(&refused).contains("HEAD is detached"));
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+}
+
+#[test]
+fn status_and_dry_run_report_a_merge_in_progress() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    commit(workspace, "paper/main.tex", "local edit");
+    repos.publish_upstream("main.tex", "conflicting remote edit");
+
+    let output = olf(workspace, &["sync"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(workspace.join(".git/MERGE_HEAD").exists());
+    let head = git(workspace, &["rev-parse", "HEAD"]);
+    let remote = git(&repos.remote, &["rev-parse", "main"]);
+
+    let status = olf(workspace, &["status", "--json"]);
+    success(&status);
+    let value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(value["unfinished"].as_str(), Some("merge"));
+    assert_eq!(value["refusal"].as_str(), Some("merge in progress"));
+    let markers = value["conflict_markers"].as_array().unwrap();
+    assert!(
+        markers
+            .iter()
+            .any(|path| path.as_str() == Some("paper/main.tex")),
+        "{value}"
+    );
+
+    let dry_run = olf(workspace, &["sync", "--push", "--dry-run"]);
+    success(&dry_run);
+    let text = stdout(&dry_run);
+    assert!(text.contains("unfinished: merge"), "{text}");
+    assert!(
+        text.contains("\npush: blocked; a merge is in progress\n"),
+        "{text}"
+    );
+    assert!(workspace.join(".git/MERGE_HEAD").exists());
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), remote);
+
+    let refused = olf(workspace, &["sync", "--push"]);
+    assert_eq!(refused.status.code(), Some(4), "{}", stderr(&refused));
+    assert!(stderr(&refused).contains("merge is in progress"));
+    assert!(workspace.join(".git/MERGE_HEAD").exists());
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), remote);
+}
+
+#[test]
+fn status_reports_a_rebase_ahead_of_a_detached_head() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    git(workspace, &["checkout", "-b", "feature"]);
+    commit(workspace, "paper/main.tex", "feature edit");
+    git(workspace, &["checkout", "main"]);
+    commit(workspace, "paper/main.tex", "main edit");
+    let output = git_command(workspace)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(["rebase", "main", "feature"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(workspace.join(".git/rebase-merge").exists());
+    let head = git(workspace, &["rev-parse", "HEAD"]);
+    let remote = git(&repos.remote, &["rev-parse", "main"]);
+
+    let status = olf(workspace, &["status", "--json"]);
+    success(&status);
+    let value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(value["unfinished"].as_str(), Some("rebase"));
+    assert_eq!(value["detached_head"].as_bool(), Some(true));
+    assert_eq!(value["refusal"].as_str(), Some("rebase in progress"));
+
+    let dry_run = olf(workspace, &["sync", "--push", "--dry-run"]);
+    success(&dry_run);
+    let text = stdout(&dry_run);
+    assert!(text.contains("unfinished: rebase"), "{text}");
+    assert!(
+        text.contains("\npush: blocked; a rebase is in progress\n"),
+        "{text}"
+    );
+    assert!(workspace.join(".git/rebase-merge").exists());
+    assert_eq!(git(workspace, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), remote);
+
+    let refused = olf(workspace, &["sync"]);
+    assert_eq!(refused.status.code(), Some(4), "{}", stderr(&refused));
+    assert!(stderr(&refused).contains("rebase is in progress"));
+    assert!(!stderr(&refused).contains("detached"));
+    assert!(workspace.join(".git/rebase-merge").exists());
+}
+
+#[test]
+fn status_and_dry_run_report_conflict_markers() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    commit(
+        workspace,
+        "paper/main.tex",
+        "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n",
+    );
+    let before = repo_state(workspace, &repos.remote);
+
+    let status = olf(workspace, &["status", "--json"]);
+    success(&status);
+    let value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(value["refusal"].as_str(), Some("conflict markers"));
+    assert_eq!(value["detached_head"].as_bool(), Some(false));
+    let markers = value["conflict_markers"].as_array().unwrap();
+    assert!(
+        markers
+            .iter()
+            .any(|path| path.as_str() == Some("paper/main.tex")),
+        "{value}"
+    );
+
+    let dry_run = olf(workspace, &["sync", "--dry-run"]);
+    success(&dry_run);
+    let text = stdout(&dry_run);
+    assert!(text.contains("conflict-markers:\npaper/main.tex"), "{text}");
+    assert!(text.contains("refusal: conflict markers"), "{text}");
+    assert!(text.contains("\npush: no\n"), "{text}");
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    let refused = olf(workspace, &["sync", "--push"]);
+    assert_eq!(refused.status.code(), Some(5), "{}", stderr(&refused));
+    assert!(stderr(&refused).contains("paper/main.tex"));
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+}
+
+#[test]
+fn dry_run_push_reports_staged_changes_without_merging() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    fs::write(workspace.join("paper/staged.tex"), "staged").unwrap();
+    git(workspace, &["add", "--", "paper/staged.tex"]);
+    let before = repo_state(workspace, &repos.remote);
+
+    let dry_run = olf(workspace, &["sync", "--push", "--dry-run"]);
+    success(&dry_run);
+    let text = stdout(&dry_run);
+    assert!(text.contains("staged-changes: yes"), "{text}");
+    assert!(text.contains("refusal: none"), "{text}");
+    assert!(
+        text.contains("\npush: blocked; the index has staged changes\n"),
+        "{text}"
+    );
+    assert!(!workspace.join(".git/MERGE_HEAD").exists());
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    let refused = olf(workspace, &["sync", "--push"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    let message = stderr(&refused);
+    assert!(message.contains("staged"), "{message}");
+    assert!(message.contains("git restore --staged"), "{message}");
+    assert!(!workspace.join(".git/MERGE_HEAD").exists());
+    assert_eq!(
+        git(workspace, &["diff", "--cached", "--name-only"]),
+        "paper/staged.tex"
+    );
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), before.remote);
+}
+
+#[test]
+fn dry_run_does_not_rewrite_the_exclude_file() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    let exclude = workspace.join(".git/info/exclude");
+    let stub = "# user\n*.bak\n# >>> olf (managed by olf; edits inside are overwritten)\n*.aux\n# <<< olf\n*.tmp\n";
+    fs::write(&exclude, stub).unwrap();
+    let before = repo_state(workspace, &repos.remote);
+
+    success(&olf(workspace, &["sync", "--dry-run"]));
+    success(&olf(workspace, &["status"]));
+    assert_eq!(fs::read_to_string(&exclude).unwrap(), stub);
+    assert_repo_unchanged(workspace, &repos.remote, &before);
+
+    success(&olf(workspace, &["sync"]));
+    let refreshed = fs::read_to_string(&exclude).unwrap();
+    assert!(refreshed.contains(".env\n"), "{refreshed}");
+    assert!(refreshed.contains("*.bbl\n"), "{refreshed}");
+    assert!(refreshed.contains("# <<< olf\n*.tmp\n"), "{refreshed}");
 }

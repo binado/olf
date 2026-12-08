@@ -3,6 +3,8 @@
 Synchronize an Overleaf project as a subtree of a Git repository. `olf sync` pulls
 Overleaf changes. `olf sync --push` pulls first, then pushes committed changes under
 the subtree directory. The rest of the workspace stays out of the Overleaf repository.
+`olf status` and `olf sync --dry-run` report that work before anything is merged
+or pushed.
 
 ## Install
 
@@ -62,6 +64,77 @@ does not advertise a default and has a single branch, olf uses that branch. Use
 Pass `--project-id ID` to override `olf.toml` for one invocation. With no project
 ID, olf uses the existing Git remote named `overleaf`. Pass `--remote NAME` to
 select another existing remote or to bypass a configured project ID.
+
+## Preview
+
+`olf status` compares the subtree with Overleaf. It resolves the remote tip
+with `git ls-remote`, then fetches that commit without updating refs or
+`FETCH_HEAD`. The last sync is the newest Overleaf commit already recorded in
+workspace history: the upstream parent of the latest subtree merge, or the
+commit recorded by the latest successful push.
+
+The report lists incoming commits and files, outgoing files under the prefix
+since that sync, and whether the merge would conflict. Paths are relative to
+the subtree. `would-publish` is yes when a clean `olf sync --push` would
+create a new Overleaf commit from the committed subtree. Uncommitted changes
+to tracked files set `worktree: dirty`; sync refuses to merge until they are
+committed or stashed. Untracked files are ignored. `incoming-commits` counts
+Overleaf commits after the last sync, including commits that do not change
+files.
+
+The same report names safety conditions that `olf sync` refuses before it
+contacts Overleaf. `detached-head` is yes when HEAD is not a branch.
+`unfinished` is `merge` or `rebase` while that operation is in progress, and
+`none` otherwise. `conflict-markers` lists subtree paths that contain conflict
+markers, from the repository root. `refusal` is `detached HEAD`,
+`merge in progress`, `rebase in progress`, or `conflict markers` in that
+priority, or `none`. Staged changes do not set `refusal`; only `olf sync --push`
+refuses them, and `olf sync --push --dry-run` says
+`push: blocked; the index has staged changes`. `olf status` and
+`olf sync --dry-run` print this and exit 0. They do not update
+`.git/info/exclude`. `olf sync` itself still refuses with exit codes 3, 4, and
+5, and still updates the exclude file.
+
+`olf status --json` prints the same report for agents:
+
+```json
+{
+  "target": "overleaf",
+  "prefix": "paper",
+  "branch": "refs/heads/main",
+  "upstream": "<commit>",
+  "last_sync": "<commit>",
+  "incoming_commits": 0,
+  "incoming": [],
+  "outgoing": [],
+  "would_conflict": false,
+  "conflict_files": [],
+  "would_publish": false,
+  "worktree_dirty": false,
+  "detached_head": false,
+  "unfinished": null,
+  "conflict_markers": [],
+  "staged_changes": false,
+  "refusal": null
+}
+```
+
+An incoming or outgoing entry has `status` and `path`. Renames also include
+`previous_path`.
+
+`olf sync --dry-run` runs the same provenance checks as `olf sync` and prints
+the summary plus unified diffs. `olf sync --push --dry-run` also reports
+whether that push would publish. Bytes in a diff that are not UTF-8 are shown
+with the Unicode replacement character. Both leave refs, `FETCH_HEAD`, the
+worktree, and the remote unchanged. Status and dry-run accept the same `--prefix`,
+`--branch`, `--remote`, and `--project-id` options as sync.
+
+```sh
+olf status
+olf status --json --prefix docs/paper
+olf sync --dry-run
+olf sync --push --dry-run
+```
 
 ## Existing subtrees
 
