@@ -1,18 +1,11 @@
-set shell := ["sh", "-cu"]
-
-# Format the Python sources.
 fmt:
-    uvx ruff format
+    cargo fmt --all
 
-# Check formatting as CI does.
 fmt-check:
-    uvx ruff format --check
+    cargo fmt --all -- --check
 
-# Run the CI linter.
 lint:
-    uvx ruff check
-    uvx --with pytest ty check
+    cargo clippy --workspace --locked --all-targets -- -D warnings
 
-# Run the test suite.
 test:
-    uv run --no-project --with pytest pytest
+    cargo test --workspace --locked

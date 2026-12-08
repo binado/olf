@@ -1,0 +1,243 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use tempfile::TempDir;
+
+struct Repositories {
+    _temp: TempDir,
+    workspace: PathBuf,
+    upstream: PathBuf,
+    remote: PathBuf,
+}
+
+impl Repositories {
+    fn new() -> Self {
+        let temp = TempDir::new().unwrap();
+        let workspace = temp.path().join("workspace");
+        let upstream = temp.path().join("upstream");
+        let remote = temp.path().join("remote.git");
+        for path in [&workspace, &upstream, &remote] {
+            fs::create_dir(path).unwrap();
+        }
+        git(&workspace, &["init", "-b", "main"]);
+        git(&upstream, &["init", "-b", "main"]);
+        git(&remote, &["init", "--bare", "-b", "main"]);
+        commit(&workspace, "README.md", "workspace only");
+        commit(&upstream, "main.tex", "original");
+        for (repo, name) in [(&workspace, "overleaf"), (&upstream, "origin")] {
+            git(repo, &["remote", "add", name, remote.to_str().unwrap()]);
+        }
+        git(&upstream, &["push", "origin", "main"]);
+        Self {
+            _temp: temp,
+            workspace,
+            upstream,
+            remote,
+        }
+    }
+
+    fn publish_upstream(&self, file: &str, contents: &str) {
+        commit(&self.upstream, file, contents);
+        git(&self.upstream, &["push", "origin", "main"]);
+    }
+}
+
+fn git_command(directory: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(directory)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
+fn git(directory: &Path, args: &[&str]) -> String {
+    let output = git_command(directory)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    success(&output);
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+fn olf(directory: &Path, args: &[&str]) -> Output {
+    olf_command(directory).args(args).output().unwrap()
+}
+
+fn olf_command(directory: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_olf"));
+    command
+        .current_dir(directory)
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .env_remove("OVERLEAF_GIT_TOKEN");
+    command
+}
+
+fn success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn commit(repo: &Path, file: &str, contents: &str) {
+    fs::write(repo.join(file), contents).unwrap();
+    git(repo, &["add", "--", file]);
+    git(repo, &["commit", "-m", file]);
+}
+
+#[test]
+fn init_pull_and_push_only_the_subtree_after_pulling() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init", "docs/my paper"]));
+    let subtree = workspace.join("docs/my paper");
+    assert_eq!(
+        fs::read_to_string(subtree.join("main.tex")).unwrap(),
+        "original"
+    );
+
+    commit(workspace, "docs/my paper/local.tex", "local change");
+    repos.publish_upstream("main.tex", "first remote change");
+    let remote_before = git(&repos.remote, &["rev-parse", "main"]);
+    success(&olf(&subtree, &["sync", "--prefix", "docs/my paper"]));
+    assert_eq!(
+        fs::read_to_string(subtree.join("main.tex")).unwrap(),
+        "first remote change"
+    );
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), remote_before);
+
+    repos.publish_upstream("main.tex", "second remote change");
+    success(&olf(
+        workspace,
+        &["sync", "--push", "--prefix", "docs/my paper"],
+    ));
+    assert_eq!(
+        git(&repos.remote, &["show", "main:main.tex"]),
+        "second remote change"
+    );
+    assert_eq!(
+        git(&repos.remote, &["show", "main:local.tex"]),
+        "local change"
+    );
+    assert_eq!(
+        git(&repos.remote, &["ls-tree", "--name-only", "main"]),
+        "local.tex\nmain.tex"
+    );
+}
+
+#[test]
+fn existing_subtree_conflict_leaves_remote_untouched() {
+    let repos = Repositories::new();
+    git(
+        &repos.workspace,
+        &["subtree", "add", "--prefix=paper", "overleaf", "main"],
+    );
+    commit(&repos.workspace, "paper/main.tex", "local edit");
+    repos.publish_upstream("main.tex", "conflicting remote edit");
+    let remote_before = git(&repos.remote, &["rev-parse", "main"]);
+
+    let output = olf(&repos.workspace, &["sync", "--push"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("subtree pull failed"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("git push using"));
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), remote_before);
+    assert_eq!(
+        git(
+            &repos.workspace,
+            &["diff", "--name-only", "--diff-filter=U"]
+        ),
+        "paper/main.tex"
+    );
+}
+
+#[test]
+fn selects_project_from_repo_root_and_accepts_cli_override() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    fs::write(workspace.join("olf.toml"), "project_id = \"configured\"\n").unwrap();
+    fs::write(workspace.join(".env"), "OVERLEAF_GIT_TOKEN='test token'\n").unwrap();
+    let rewrite = format!("url.{}.insteadOf", repos.remote.display());
+    git(
+        workspace,
+        &["config", &rewrite, "https://git.overleaf.com/configured"],
+    );
+    let nested = workspace.join("nested");
+    fs::create_dir(&nested).unwrap();
+    success(&olf(&nested, &["init"]));
+
+    repos.publish_upstream("main.tex", "from override");
+    fs::write(
+        workspace.join("olf.toml"),
+        "project_id = \"wrong/project\"\n",
+    )
+    .unwrap();
+    git(
+        workspace,
+        &["config", &rewrite, "https://git.overleaf.com/override"],
+    );
+    success(&olf(&nested, &["sync", "--project-id", "override"]));
+    assert_eq!(
+        fs::read_to_string(workspace.join("paper/main.tex")).unwrap(),
+        "from override"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn credential_helper_uses_env_or_dotenv_and_is_scoped_to_overleaf() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&olf(workspace, &["init"]));
+    commit(workspace, "paper/local.tex", "local");
+    fs::write(
+        workspace.join(".env"),
+        "OVERLEAF_GIT_TOKEN='dotenv token'\n",
+    )
+    .unwrap();
+
+    let hook = workspace.join(".git/hooks/pre-push");
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+set -eu
+actual=$(printf 'protocol=https\nhost=git.overleaf.com\n\n' | git credential fill)
+expected=$(printf 'protocol=https\nhost=git.overleaf.com\nusername=git\npassword=%s\n' "$EXPECTED_TOKEN")
+test "$actual" = "$expected"
+if printf 'protocol=https\nhost=example.invalid\n\n' | git credential fill >/dev/null 2>&1; then
+    exit 1
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (exported, expected) in [(None, "dotenv token"), (Some("env token"), "env token")] {
+        let mut command = olf_command(workspace);
+        command
+            .env("EXPECTED_TOKEN", expected)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["sync", "--push"]);
+        if let Some(token) = exported {
+            command.env("OVERLEAF_GIT_TOKEN", token);
+        }
+        let output = command.output().unwrap();
+        success(&output);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(expected));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}
