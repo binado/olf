@@ -1,10 +1,15 @@
-name: PyPI wheels
+name: Release
 
 on:
+  push:
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
-  release:
-    types: [published]
+    inputs:
+      test-pypi:
+        description: Publish the tested wheels to TestPyPI
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,7 +52,7 @@ jobs:
       - name: Install wheel and run CLI
         shell: bash
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
         run: |
           python - <<'PY'
           import os
@@ -96,12 +101,11 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'release' && !github.event.release.prerelease
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.test-pypi)
     needs: wheels
     runs-on: ubuntu-24.04
     environment:
-      name: pypi
-      url: https://pypi.org/project/olf/
+      name: ${{ github.event_name == 'push' && 'pypi' || 'testpypi' }}
     permissions:
       id-token: write
     steps:
@@ -110,6 +114,14 @@ jobs:
           pattern: wheel-*
           path: dist
           merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Publish to PyPI
+        if: github.event_name == 'push'
+        uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
+      - name: Publish to TestPyPI
+        if: github.event_name == 'workflow_dispatch' && inputs.test-pypi
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          repository-url: https://test.pypi.org/legacy/

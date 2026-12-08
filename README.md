@@ -84,13 +84,18 @@ use `cargo run -p olf -- --help`.
 
 ## PyPI releases
 
-The **PyPI wheels** workflow builds and tests wheels on pull requests and manual
-runs. Download the wheel for your platform from the workflow artifacts to try it
-before publication.
+The **Release** workflow builds and tests wheels on pull requests, manual runs,
+and pushes of tags matching `v*`. Download the wheel for your platform from the
+workflow artifacts to try it before publication.
 
-Before the first release, configure a [PyPI Trusted Publisher][trusted-publisher]
-for owner `binado`, repository `olf`, workflow `pypi.yml`, and environment
-`pypi`. A published, non-prerelease GitHub release with tag `v<VERSION>` uploads
-the tested wheels. The tag must match the version in the root `Cargo.toml`.
+For a PyPI release, configure a [Trusted Publisher][trusted-publisher] for owner
+`binado`, repository `olf`, workflow `release.yml`, and environment `pypi`.
+Push a tag `v<VERSION>` matching the version in the root `Cargo.toml`. After
+every wheel passes its install check, the publish job uploads the wheels from
+that run to PyPI.
+
+For a TestPyPI run, configure a separate Trusted Publisher on TestPyPI for the
+`testpypi` environment and enable the `test-pypi` input when running the workflow
+manually. Manual runs build and test only by default.
 
 [trusted-publisher]: https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/
