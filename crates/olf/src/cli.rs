@@ -44,7 +44,11 @@ pub enum Command {
 Examples:
   olf sync
   olf sync --push
+  olf sync --dry-run
   olf sync --push --prefix docs/paper
+
+`status` and `--dry-run` report detached HEAD, an unfinished merge or rebase,
+and conflict markers in the preview. They exit 0 instead of codes 3, 4, and 5.
 
 Exit codes:
   0  success
@@ -58,8 +62,22 @@ Exit codes:
         #[arg(long)]
         push: bool,
 
+        /// Show the merge and push without changing the repository
+        #[arg(long)]
+        dry_run: bool,
+
         /// Subtree path relative to the repository root
         #[arg(long, default_value = "paper")]
         prefix: String,
+    },
+    /// Report incoming and outgoing subtree changes
+    Status {
+        /// Subtree path relative to the repository root
+        #[arg(long, default_value = "paper")]
+        prefix: String,
+
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
     },
 }

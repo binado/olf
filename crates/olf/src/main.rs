@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod exclude;
+mod preview;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -15,6 +16,7 @@ use clap::Parser;
 
 use cli::{Cli, Command as Action};
 use config::TOKEN;
+use preview::{Preview, parse_merge_tree, parse_name_status, relative_to_prefix};
 
 const EXIT_DETACHED: u8 = 3;
 const EXIT_IN_PROGRESS: u8 = 4;
@@ -101,16 +103,34 @@ fn run(cli: Cli) -> Result<(), ExitError> {
             )?;
             Ok(())
         }
-        Action::Sync { push, prefix } => {
+        Action::Sync {
+            push,
+            prefix,
+            dry_run,
+        } => {
             let directory = subtree_directory(&prefix)?;
             // Local repairs and refusals happen before `remote_branch`, which
-            // may contact Overleaf to resolve the default branch.
-            git.ensure_excludes()?;
+            // may contact Overleaf to resolve the default branch. Status and
+            // dry-run report the same conditions without writing excludes or
+            // refusing.
+            if !dry_run {
+                git.ensure_excludes()?;
+            }
             git.require_committed_directory(&directory)?;
             git.warn_tracked_artifacts(&directory)?;
-            git.refuse_unsafe_sync(&directory, push)?;
+            if !dry_run {
+                git.refuse_unsafe_sync(&directory, push)?;
+            }
             let remote_ref = git.remote_branch(&target, branch.as_deref())?;
-            git.sync(&target, &remote_ref, &directory, push)?;
+            git.sync(&target, &remote_ref, &directory, push, dry_run)?;
+            Ok(())
+        }
+        Action::Status { prefix, json } => {
+            let directory = subtree_directory(&prefix)?;
+            git.require_committed_directory(&directory)?;
+            git.warn_tracked_artifacts(&directory)?;
+            let remote_ref = git.remote_branch(&target, branch.as_deref())?;
+            git.status(&target, &remote_ref, &directory, json)?;
             Ok(())
         }
     }
@@ -200,8 +220,81 @@ impl Git {
         Ok(reference)
     }
 
-    fn sync(&self, target: &str, reference: &str, directory: &str, push: bool) -> Result<()> {
-        let local_tree = format!("HEAD:{directory}");
+    fn sync(
+        &self,
+        target: &str,
+        reference: &str,
+        directory: &str,
+        push: bool,
+        dry_run: bool,
+    ) -> Result<()> {
+        let upstream = self.fetched_upstream(target, reference, directory, push)?;
+        if dry_run {
+            return self.print_dry_run(target, reference, directory, &upstream, push);
+        }
+        self.run(
+            &[
+                "subtree",
+                "merge",
+                &format!("--prefix={directory}"),
+                "-m",
+                "chore: merge Overleaf",
+                "--",
+                &upstream,
+            ],
+            "subtree pull failed",
+        )?;
+        if push {
+            self.publish(target, reference, &upstream, &format!("HEAD:{directory}"))?;
+        }
+        Ok(())
+    }
+
+    fn status(&self, target: &str, reference: &str, directory: &str, json: bool) -> Result<()> {
+        let upstream = self.fetched_upstream(target, reference, directory, false)?;
+        let preview = self.preview(target, reference, directory, &upstream)?;
+        if json {
+            println!("{}", preview.to_json()?);
+        } else {
+            println!("{}", preview.status_text());
+        }
+        Ok(())
+    }
+
+    fn print_dry_run(
+        &self,
+        target: &str,
+        reference: &str,
+        directory: &str,
+        upstream: &str,
+        push: bool,
+    ) -> Result<()> {
+        let preview = self.preview(target, reference, directory, upstream)?;
+        let head_tree = format!("HEAD:{directory}");
+        let incoming_diff = self.read_display(
+            &["diff", "--find-renames", &preview.last_sync, upstream],
+            "could not diff incoming changes",
+        )?;
+        let outgoing_diff = self.read_display(
+            &["diff", "--find-renames", &preview.last_sync, &head_tree],
+            "could not diff outgoing changes",
+        )?;
+        println!(
+            "{}",
+            preview.dry_run_text(push, &incoming_diff, &outgoing_diff)
+        );
+        Ok(())
+    }
+
+    /// Resolve the remote commit after the subtree provenance checks.
+    /// The fetch stores the commit object and does not update refs or FETCH_HEAD.
+    fn fetched_upstream(
+        &self,
+        target: &str,
+        reference: &str,
+        directory: &str,
+        push: bool,
+    ) -> Result<String> {
         self.require_committed_directory(directory)?;
         let imports = self.subtree_imports(directory)?;
         if push && !target.starts_with("https://git.overleaf.com/") {
@@ -238,11 +331,13 @@ impl Git {
                     && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
                 .then_some(oid)
             })
-            .context("remote did not advertise a commit for the selected branch")?;
+            .context("remote did not advertise a commit for the selected branch")?
+            .to_owned();
 
         // Fetch the advertised object without updating refs or FETCH_HEAD.
-        self.run(
-            &[
+        let status = self
+            .command()
+            .args([
                 "fetch",
                 "--no-tags",
                 "--no-write-fetch-head",
@@ -251,31 +346,196 @@ impl Git {
                 "--refmap=",
                 "--",
                 target,
-                upstream,
-            ],
-            "subtree fetch failed",
-        )?;
-        let split = self.current_subtree_import(directory, upstream, &imports)?;
+                &upstream,
+            ])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .context("could not run Git")?;
+        ensure!(status.success(), "subtree fetch failed ({status})");
+        let split = self.current_subtree_import(directory, &upstream, &imports)?;
         ensure!(
-            self.is_ancestor(&split, upstream)?,
+            self.is_ancestor(&split, &upstream)?,
             "remote branch does not descend from the current import of subtree '{directory}'"
         );
-        self.run(
+        Ok(upstream)
+    }
+
+    fn preview(
+        &self,
+        target: &str,
+        reference: &str,
+        directory: &str,
+        upstream: &str,
+    ) -> Result<Preview> {
+        // Newest upstream commit reachable from HEAD. A subtree merge records
+        // the fetched tip as a parent, and a successful push records the
+        // published commit the same way.
+        let last_sync = self.read(
+            &["merge-base", "HEAD", upstream],
+            "could not find the last synced upstream commit",
+        )?;
+        let head_tree = format!("HEAD:{directory}");
+        let incoming = parse_name_status(&self.read_exact(
             &[
-                "subtree",
-                "merge",
-                &format!("--prefix={directory}"),
-                "-m",
-                "chore: merge Overleaf",
-                "--",
+                "diff",
+                "--find-renames",
+                "--name-status",
+                "-z",
+                &last_sync,
                 upstream,
             ],
-            "subtree pull failed",
+            "could not list incoming changes",
+        )?)?;
+        let outgoing = parse_name_status(&self.read_exact(
+            &[
+                "diff",
+                "--find-renames",
+                "--name-status",
+                "-z",
+                &last_sync,
+                &head_tree,
+            ],
+            "could not list outgoing changes",
+        )?)?;
+        let incoming_commits = if last_sync == upstream {
+            0
+        } else {
+            let range = format!("{last_sync}..{upstream}");
+            self.read(
+                &["rev-list", "--count", &range],
+                "could not count incoming commits",
+            )?
+            .parse()
+            .context("could not count incoming commits")?
+        };
+        let (would_conflict, conflict_files, merged_tree) =
+            self.predict_merge(directory, upstream)?;
+        let would_publish = if would_conflict {
+            false
+        } else {
+            self.merged_subtree_differs(&merged_tree, directory, upstream)?
+        };
+        let detached_head = self.head_is_detached()?;
+        let unfinished = match self.unfinished_operation()? {
+            Some(Unfinished::Merge) => Some("merge".to_owned()),
+            Some(Unfinished::Rebase) => Some("rebase".to_owned()),
+            None => None,
+        };
+        let conflict_markers = self.conflicted_files(directory)?;
+        let staged_changes = self.diff_index_changed(true)?;
+        let refusal =
+            preview::sync_refusal(detached_head, unfinished.as_deref(), &conflict_markers);
+        Ok(Preview {
+            target: target.to_owned(),
+            prefix: directory.to_owned(),
+            branch: reference.to_owned(),
+            upstream: upstream.to_owned(),
+            last_sync,
+            incoming_commits,
+            incoming,
+            outgoing,
+            would_conflict,
+            conflict_files,
+            would_publish,
+            worktree_dirty: self.worktree_dirty()?,
+            detached_head,
+            unfinished,
+            conflict_markers,
+            staged_changes,
+            refusal,
+        })
+    }
+
+    fn predict_merge(
+        &self,
+        directory: &str,
+        upstream: &str,
+    ) -> Result<(bool, Vec<String>, String)> {
+        // `git subtree merge` is `git merge -Xsubtree=<prefix>`. merge-tree
+        // applies that merge and writes a result tree, without updating refs,
+        // HEAD, the index, or the worktree.
+        let strategy = format!("subtree={directory}");
+        let output = self
+            .command()
+            .args([
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "-z",
+                "-X",
+                &strategy,
+                "HEAD",
+                upstream,
+            ])
+            .output()
+            .context("could not run Git")?;
+        let code = output
+            .status
+            .code()
+            .context("could not preview the subtree merge")?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            matches!(code, 0 | 1),
+            "could not preview the subtree merge ({}): {}",
+            output.status,
+            stderr.trim()
+        );
+        let stdout = String::from_utf8(output.stdout).context("Git output must be UTF-8")?;
+        let (tree, files) = parse_merge_tree(&stdout)?;
+        let conflict_files = files
+            .iter()
+            .map(|path| relative_to_prefix(directory, path))
+            .collect::<Vec<_>>();
+        Ok((
+            code == 1 || !conflict_files.is_empty(),
+            conflict_files,
+            tree,
+        ))
+    }
+
+    fn merged_subtree_differs(
+        &self,
+        merged_tree: &str,
+        directory: &str,
+        upstream: &str,
+    ) -> Result<bool> {
+        let merged_prefix = self.read(
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("{merged_tree}:{directory}"),
+            ],
+            "could not read the merged subtree",
         )?;
-        if push {
-            self.publish(target, reference, upstream, &local_tree)?;
+        let upstream_tree = self.read(
+            &["rev-parse", "--verify", &format!("{upstream}^{{tree}}")],
+            "could not resolve the remote tree",
+        )?;
+        Ok(merged_prefix != upstream_tree)
+    }
+
+    /// Match `git subtree merge`, which refuses tracked worktree or index
+    /// changes via diff-index and does not refresh the index.
+    fn worktree_dirty(&self) -> Result<bool> {
+        Ok(self.diff_index_changed(false)? || self.diff_index_changed(true)?)
+    }
+
+    fn diff_index_changed(&self, cached: bool) -> Result<bool> {
+        let mut command = self.command();
+        command.arg("diff-index");
+        if cached {
+            command.arg("--cached");
         }
-        Ok(())
+        command
+            .args(["--exit-code", "--quiet", "HEAD"])
+            .stdout(std::process::Stdio::null());
+        let status = command.status().context("could not inspect the worktree")?;
+        match status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => anyhow::bail!("could not inspect the worktree ({status})"),
+        }
     }
 
     fn current_subtree_import(
@@ -779,6 +1039,19 @@ impl Git {
     }
 
     fn read(&self, args: &[&str], failure: &str) -> Result<String> {
+        Ok(self.read_exact(args, failure)?.trim().to_owned())
+    }
+
+    fn read_exact(&self, args: &[&str], failure: &str) -> Result<String> {
+        String::from_utf8(self.captured(args, failure)?).context("Git output must be UTF-8")
+    }
+
+    /// Diffs may contain Latin-1 TeX bytes. Show them rather than aborting a preview.
+    fn read_display(&self, args: &[&str], failure: &str) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.captured(args, failure)?).into_owned())
+    }
+
+    fn captured(&self, args: &[&str], failure: &str) -> Result<Vec<u8>> {
         let output = self
             .command()
             .args(args)
@@ -786,10 +1059,7 @@ impl Git {
             .output()
             .context("could not run Git")?;
         ensure!(output.status.success(), "{failure} ({})", output.status);
-        Ok(String::from_utf8(output.stdout)
-            .context("Git output must be UTF-8")?
-            .trim()
-            .to_owned())
+        Ok(output.stdout)
     }
 
     fn run(&self, args: &[&str], failure: &str) -> Result<()> {
