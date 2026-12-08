@@ -533,3 +533,61 @@ fn rejects_a_merge_of_distinct_imports_at_the_same_path() {
     assert_eq!(git(workspace, &["rev-parse", "HEAD"]), local);
     assert_eq!(git(&repos.remote, &["rev-parse", "main"]), remote);
 }
+
+#[test]
+fn repeatedly_pulls_and_pushes_with_a_same_name_upstream_directory() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    fs::create_dir(repos.upstream.join("paper")).unwrap();
+    repos.publish_upstream("paper/appendix.tex", "initial appendix");
+    success(&olf(workspace, &["init"]));
+
+    for contents in ["first remote edit", "second remote edit"] {
+        repos.publish_upstream("paper/appendix.tex", contents);
+        success(&olf(workspace, &["sync"]));
+        assert_eq!(
+            fs::read_to_string(workspace.join("paper/paper/appendix.tex")).unwrap(),
+            contents
+        );
+    }
+
+    for contents in ["first local edit", "second local edit"] {
+        commit(workspace, "paper/paper/appendix.tex", contents);
+        success(&olf(workspace, &["sync", "--push"]));
+        assert_eq!(
+            git(&repos.remote, &["show", "main:paper/appendix.tex"]),
+            contents
+        );
+    }
+    success(&olf(workspace, &["sync"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn retries_a_rejected_push_with_a_same_name_upstream_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    fs::create_dir(repos.upstream.join("paper")).unwrap();
+    repos.publish_upstream("paper/appendix.tex", "remote appendix");
+    success(&olf(workspace, &["init"]));
+    commit(workspace, "paper/paper/appendix.tex", "local appendix");
+    let upstream = git(&repos.remote, &["rev-parse", "main"]);
+
+    let hook = repos.remote.join("hooks/pre-receive");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = olf(workspace, &["sync", "--push"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Overleaf push failed"));
+    assert_eq!(git(&repos.remote, &["rev-parse", "main"]), upstream);
+
+    fs::remove_file(hook).unwrap();
+    success(&olf(workspace, &["sync", "--push"]));
+    assert_eq!(
+        git(&repos.remote, &["show", "main:paper/appendix.tex"]),
+        "local appendix"
+    );
+    success(&olf(workspace, &["sync"]));
+}

@@ -155,7 +155,7 @@ impl Git {
             )? == "tree",
             "subtree path must name a committed directory"
         );
-        let split = self.current_subtree_import(directory)?;
+        let imports = self.subtree_imports(directory)?;
         if push && !target.starts_with("https://git.overleaf.com/") {
             let fetch_url = self.read(
                 &["remote", "get-url", "--", target],
@@ -207,18 +207,11 @@ impl Git {
             ],
             "subtree fetch failed",
         )?;
-        let status = self
-            .command()
-            .args(["merge-base", "--is-ancestor", &split, upstream])
-            .status()
-            .context("could not compare subtree and upstream history")?;
-        match status.code() {
-            Some(0) => {}
-            Some(1) => anyhow::bail!(
-                "remote branch does not descend from the current import of subtree '{directory}'"
-            ),
-            _ => anyhow::bail!("could not compare subtree and upstream history ({status})"),
-        }
+        let split = self.current_subtree_import(directory, upstream, &imports)?;
+        ensure!(
+            self.is_ancestor(&split, upstream)?,
+            "remote branch does not descend from the current import of subtree '{directory}'"
+        );
         self.run(
             &[
                 "subtree",
@@ -237,8 +230,12 @@ impl Git {
         Ok(())
     }
 
-    fn current_subtree_import(&self, directory: &str) -> Result<String> {
-        let imports = self.subtree_imports(directory)?;
+    fn current_subtree_import(
+        &self,
+        directory: &str,
+        upstream: &str,
+        imports: &HashMap<String, String>,
+    ) -> Result<String> {
         let mut pending = vec![self.read(&["rev-parse", "HEAD"], "could not resolve HEAD")?];
         let mut visited = HashSet::new();
         let mut origin = None;
@@ -265,7 +262,9 @@ impl Git {
                 "could not read subtree ancestry",
             )?;
             let mut continued = false;
-            for parent in parents.split_whitespace() {
+            let mut parents = parents.split_whitespace();
+            let first = parents.next();
+            for parent in first.into_iter().chain(parents) {
                 let entry = self.read(
                     &[
                         "--literal-pathspecs",
@@ -277,10 +276,21 @@ impl Git {
                     ],
                     "could not inspect subtree ancestry",
                 )?;
-                if entry == "tree" {
-                    pending.push(parent.to_owned());
-                    continued = true;
+                if entry != "tree" {
+                    continue;
                 }
+                // A subtree merge can have an upstream parent whose root
+                // also contains a directory with the workspace prefix.
+                if let Some(first) = first.filter(|first| *first != parent) {
+                    if self.is_ancestor(parent, upstream)?
+                        || self
+                            .is_publication_parent(&commit, first, parent, directory, upstream)?
+                    {
+                        continue;
+                    }
+                }
+                pending.push(parent.to_owned());
+                continued = true;
             }
             // Crossing a parent without this directory would allow an older,
             // deleted import to authorize publishing the current directory.
@@ -289,6 +299,52 @@ impl Git {
             }
         }
         origin.ok_or_else(missing)
+    }
+
+    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        let status = self
+            .command()
+            .args(["merge-base", "--is-ancestor", ancestor, descendant])
+            .status()
+            .context("could not compare subtree and upstream history")?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => anyhow::bail!("could not compare subtree and upstream history ({status})"),
+        }
+    }
+
+    fn is_publication_parent(
+        &self,
+        merge: &str,
+        workspace: &str,
+        side: &str,
+        directory: &str,
+        upstream: &str,
+    ) -> Result<bool> {
+        // A recorded publication may still be local after a failed push.
+        // Its sole parent is upstream and its root mirrors the workspace subtree.
+        let base = self.read(
+            &["show", "-s", "--format=%P", side],
+            "could not inspect publication ancestry",
+        )?;
+        if base.is_empty() || base.contains(' ') || !self.is_ancestor(&base, upstream)? {
+            return Ok(false);
+        }
+
+        let trees = self.read(
+            &[
+                "rev-parse",
+                &format!("{merge}^{{tree}}"),
+                &format!("{workspace}^{{tree}}"),
+                &format!("{workspace}:{directory}"),
+                &format!("{side}^{{tree}}"),
+            ],
+            "could not verify the recorded publication trees",
+        )?;
+        let trees: Vec<_> = trees.lines().collect();
+        Ok(matches!(trees.as_slice(), [merge, workspace, subtree, side]
+            if merge == workspace && subtree == side))
     }
 
     fn subtree_imports(&self, directory: &str) -> Result<HashMap<String, String>> {
