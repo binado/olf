@@ -7,15 +7,15 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
     io::ErrorKind,
-    path::{Component, Path, PathBuf},
+    path::PathBuf,
     process::{Command, ExitCode},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use clap::Parser;
 
 use cli::{Cli, Command as Action};
-use config::TOKEN;
+use config::{ConfigFormat, TOKEN};
 use preview::{Preview, parse_merge_tree, parse_name_status, relative_to_prefix};
 
 const EXIT_DETACHED: u8 = 3;
@@ -73,42 +73,61 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), ExitError> {
     let root = repository_root()?;
+    let prefix = command_prefix(&cli.command);
+    let write_config = command_write_config(&cli.command);
     let mut git = Git { root, token: None };
-    let target = config::target(&git.root, cli.project_id, cli.remote)?;
-    if !target.starts_with("https://git.overleaf.com/") {
+    let resolved = config::resolve(
+        &git.root,
+        config::Overrides {
+            project: cli.project.as_deref(),
+            project_id: cli.project_id.as_deref(),
+            remote: cli.remote.as_deref(),
+            branch: cli.branch.as_deref(),
+            prefix: prefix.as_deref(),
+        },
+    )?;
+    if let Some(format) = write_config {
+        config::ensure_can_write(resolved.source, format)?;
+    }
+    if !resolved.target.starts_with("https://git.overleaf.com/") {
         let status = git
             .command()
-            .args(["remote", "get-url", "--", &target])
+            .args(["remote", "get-url", "--", &resolved.target])
             .stdout(std::process::Stdio::null())
             .status()
             .context("could not check the Git remote")?;
         if !status.success() {
-            return Err(
-                anyhow::anyhow!("configure a Git remote or set project_id in olf.toml").into(),
-            );
+            return Err(anyhow!(
+                "no Git remote named '{}'; add the remote or set project_id",
+                resolved.target
+            )
+            .into());
         }
     }
     git.token = config::token(&git.root)?;
-    let branch = cli.branch.clone();
     match cli.command {
-        Action::Init { directory } => {
-            let directory = subtree_directory(&directory)?;
+        Action::Init { .. } => {
             git.ensure_excludes()?;
-            git.warn_tracked_artifacts(&directory)?;
-            let remote_ref = git.remote_branch(&target, branch.as_deref())?;
-            let prefix = format!("--prefix={directory}");
+            git.warn_tracked_artifacts(&resolved.prefix)?;
+            let remote_ref = git.remote_branch(&resolved.target, resolved.branch.as_deref())?;
+            let prefix = format!("--prefix={}", resolved.prefix);
             git.run(
-                &["subtree", "add", &prefix, "--", &target, &remote_ref],
+                &[
+                    "subtree",
+                    "add",
+                    &prefix,
+                    "--",
+                    &resolved.target,
+                    &remote_ref,
+                ],
                 "subtree add failed",
             )?;
+            if let Some(format) = write_config {
+                config::write(&git.root, format, &resolved)?;
+            }
             Ok(())
         }
-        Action::Sync {
-            push,
-            prefix,
-            dry_run,
-        } => {
-            let directory = subtree_directory(&prefix)?;
+        Action::Sync { push, dry_run, .. } => {
             // Local repairs and refusals happen before `remote_branch`, which
             // may contact Overleaf to resolve the default branch. Status and
             // dry-run report the same conditions without writing excludes or
@@ -116,23 +135,49 @@ fn run(cli: Cli) -> Result<(), ExitError> {
             if !dry_run {
                 git.ensure_excludes()?;
             }
-            git.require_committed_directory(&directory)?;
-            git.warn_tracked_artifacts(&directory)?;
+            git.require_committed_directory(&resolved.prefix)?;
+            git.warn_tracked_artifacts(&resolved.prefix)?;
             if !dry_run {
-                git.refuse_unsafe_sync(&directory, push)?;
+                git.refuse_unsafe_sync(&resolved.prefix, push)?;
             }
-            let remote_ref = git.remote_branch(&target, branch.as_deref())?;
-            git.sync(&target, &remote_ref, &directory, push, dry_run)?;
+            let remote_ref = git.remote_branch(&resolved.target, resolved.branch.as_deref())?;
+            git.sync(
+                &resolved.target,
+                &remote_ref,
+                &resolved.prefix,
+                push,
+                dry_run,
+            )?;
             Ok(())
         }
-        Action::Status { prefix, json } => {
-            let directory = subtree_directory(&prefix)?;
-            git.require_committed_directory(&directory)?;
-            git.warn_tracked_artifacts(&directory)?;
-            let remote_ref = git.remote_branch(&target, branch.as_deref())?;
-            git.status(&target, &remote_ref, &directory, json)?;
+        Action::Status { json, .. } => {
+            git.require_committed_directory(&resolved.prefix)?;
+            git.warn_tracked_artifacts(&resolved.prefix)?;
+            let remote_ref = git.remote_branch(&resolved.target, resolved.branch.as_deref())?;
+            git.status(&resolved.target, &remote_ref, &resolved.prefix, json)?;
             Ok(())
         }
+    }
+}
+
+fn command_prefix(command: &Action) -> Option<String> {
+    match command {
+        Action::Init {
+            prefix, directory, ..
+        }
+        | Action::Sync {
+            prefix, directory, ..
+        }
+        | Action::Status {
+            prefix, directory, ..
+        } => prefix.clone().or_else(|| directory.clone()),
+    }
+}
+
+fn command_write_config(command: &Action) -> Option<ConfigFormat> {
+    match command {
+        Action::Init { write_config, .. } => write_config.map(ConfigFormat::from),
+        Action::Sync { .. } | Action::Status { .. } => None,
     }
 }
 
@@ -146,26 +191,6 @@ fn repository_root() -> Result<PathBuf> {
     Ok(PathBuf::from(
         root.trim_end_matches('\n').trim_end_matches('\r'),
     ))
-}
-
-fn subtree_directory(directory: &str) -> Result<String> {
-    let path = Path::new(directory);
-    ensure!(
-        !directory.contains(['\n', '\r']) && path.components().all(|component| {
-            matches!(component, Component::CurDir)
-                || matches!(component, Component::Normal(part) if !part.eq_ignore_ascii_case(".git"))
-        }),
-        "subtree path must be relative to the repository root"
-    );
-    let parts: Vec<_> = path
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(part) => part.to_str(),
-            _ => None,
-        })
-        .collect();
-    ensure!(!parts.is_empty(), "subtree path must name a directory");
-    Ok(parts.join("/"))
 }
 
 struct Git {

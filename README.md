@@ -25,12 +25,50 @@ cargo install --path crates/olf --locked
 
 ## Set up a project
 
-Put the Overleaf project ID in `olf.toml` at the root of your Git worktree. The ID
-is the last component of the project’s Git URL.
+Configuration lives at the root of the Git worktree, in `olf.toml` or in a
+`[tool.olf]` table in `pyproject.toml`. Both files use the same keys. Precedence
+is command-line flags, then `olf.toml`, then `[tool.olf]`. `--project-id`,
+`--remote`, `--branch`, `--prefix`, and the positional prefix each replace the
+configured value. `--remote` bypasses a configured project ID, and
+`--project-id` bypasses a configured remote.
+
+If `olf.toml` exists and `pyproject.toml` also contains `[tool.olf]`, olf exits
+with an error and names both files. An `olf.toml` file counts even when it is
+empty. Delete one of the two configurations; values are not merged across files.
+
+`project_id` is the last component of the project’s Git URL, not the URL itself.
+`https://git.overleaf.com/1234567890abcdef12345678` is rejected, and the error
+tells you to use `1234567890abcdef12345678`.
 
 ```toml
 project_id = "1234567890abcdef12345678"
+prefix = "paper" # subtree path; defaults to paper
+# branch = "main" # optional; defaults to the remote HEAD
 ```
+
+`remote` names an existing Git remote and is mutually exclusive with
+`project_id`. When neither is set, olf uses a remote named `overleaf`. If that
+remote does not exist, the error includes its name. The same table can be written
+under `[tool.olf]` in `pyproject.toml`.
+
+Several Overleaf projects can share one repository. Each named table has its own
+`project_id` or `remote`, `prefix`, and optional `branch`. With exactly one
+entry, olf selects it. With more than one, pass `--project NAME`.
+
+```toml
+[projects.thesis]
+project_id = "1234567890abcdef12345678"
+prefix = "thesis"
+
+[projects.notes]
+project_id = "abcdef1234567890abcdef12"
+prefix = "notes"
+branch = "main"
+```
+
+In `pyproject.toml` those tables are `[tool.olf.projects.thesis]` and
+`[tool.olf.projects.notes]`. Top-level keys together with `[projects]` are an
+error; use one form.
 
 Export `OVERLEAF_GIT_TOKEN` or set it in a repository-root `.env` file. An
 exported value takes precedence. Git supplies the token to
@@ -49,24 +87,42 @@ From a Git worktree with an initial commit:
 
 ```sh
 olf init paper
+olf status
+olf sync --dry-run
 olf sync
 olf sync --push
 ```
 
 `init` imports the project’s history and creates a commit under a new directory.
-For another directory, pass `olf init docs/paper` and
-`olf sync --prefix docs/paper`. Paths are relative to the worktree root, including
-when you run the command from a subdirectory. olf follows the remote's advertised
-default branch, whether it is `main`, `master`, or another branch. If the remote
-does not advertise a default and has a single branch, olf uses that branch. Use
-`--branch NAME` to select a specific branch or resolve an ambiguous default.
+`init`, `sync` (including `--dry-run`), and `status` take the subtree path the
+same way: `--prefix PATH` or a positional `PATH`. `olf init docs/paper`,
+`olf status docs/paper`, and `olf sync --dry-run docs/paper` all select
+`docs/paper`. Paths are relative to the worktree root, including when you run
+the command from a subdirectory. The default path is the configured `prefix`,
+or `paper`. `--project` selects a named project for every command.
 
-Pass `--project-id ID` to override `olf.toml` for one invocation. With no project
-ID, olf uses the existing Git remote named `overleaf`. Pass `--remote NAME` to
-select another existing remote or to bypass a configured project ID.
+`olf init --write-config olf` records the prefix used for that import in
+`olf.toml`, and the project id or remote and the branch when those were set.
+`--write-config pyproject` records the same settings under `[tool.olf]` and
+leaves the rest of `pyproject.toml` unchanged, including comments. Writing one
+file while the other already defines configuration is an error. With
+`--project NAME`, or when the only configured project is selected
+automatically, the settings are written to that named table.
+
+olf follows the remote's advertised default branch, whether it is `main`,
+`master`, or another branch. If the remote does not advertise a default and has
+a single branch, olf uses that branch. Use `--branch NAME` to select a specific
+branch or resolve an ambiguous default. A configured `branch` is used when the
+flag is omitted.
+
+Pass `--project-id ID` to override the configured project for one invocation.
+Pass `--remote NAME` to select another existing remote or to bypass a configured
+project ID.
 
 ## Preview
 
+`olf status` and `olf sync --dry-run` use the same project, remote, branch, and
+prefix resolution as `sync`, including `--project` and a positional path.
 `olf status` compares the subtree with Overleaf. It resolves the remote tip
 with `git ls-remote`, then fetches that commit without updating refs or
 `FETCH_HEAD`. The last sync is the newest Overleaf commit already recorded in
