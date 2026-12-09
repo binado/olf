@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use anyhow::{Result, bail, ensure};
 
 /// Maximum characters kept on a generated subject or bullet.
@@ -123,7 +125,7 @@ pub(crate) fn generated_message(commits: &[HistoryCommit], prefix: &str) -> Stri
             }
             if commits.len() > listed {
                 let remaining = commits.len() - listed;
-                message.push_str(&format!("\n- ... and {remaining} more"));
+                let _ = write!(message, "\n- ... and {remaining} more");
             }
             message
         }
@@ -322,7 +324,7 @@ ada@example.com\u{1f}2020-01-02T03:04:05+00:00\0\n";
         assert_eq!(commits[0].parents.len(), 2);
         assert_eq!(commits[0].author_name, "Ada");
         assert!(parse_commit_log("not a record").is_err());
-        assert!(parse_commit_log("").unwrap().is_empty());
+        assert_eq!(parse_commit_log("").unwrap().as_slice(), []);
     }
 
     #[test]

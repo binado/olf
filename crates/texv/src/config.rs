@@ -27,6 +27,7 @@ pub enum ConfigSource {
     Pyproject,
 }
 
+#[derive(Clone, Copy)]
 pub struct Overrides<'a> {
     pub project: Option<&'a str>,
     pub project_id: Option<&'a str>,
@@ -147,7 +148,7 @@ fn ensure_can_write(source: Option<ConfigSource>, format: ConfigFormat) -> Resul
         (ConfigFormat::Pyproject, Some(ConfigSource::TexvToml)) => {
             bail!("texv.toml already defines configuration; remove it or pass --write-config texv");
         }
-        (ConfigFormat::Texv, _) | (ConfigFormat::Pyproject, _) => Ok(()),
+        (_, _) => Ok(()),
     }
 }
 
@@ -325,12 +326,12 @@ fn pyproject_texv(text: &str) -> Result<Option<FileConfig>> {
     let document = text
         .parse::<DocumentMut>()
         .context("invalid pyproject.toml")?;
-    let Some(texv) = document.get("tool").and_then(|tool| tool.get("texv")) else {
+    let Some(tool_texv) = document.get("tool").and_then(|tool| tool.get("texv")) else {
         return Ok(None);
     };
     let mut extracted = DocumentMut::new();
     *extracted.as_table_mut() =
-        table_from_item(texv).context("invalid [tool.texv] in pyproject.toml")?;
+        table_from_item(tool_texv).context("invalid [tool.texv] in pyproject.toml")?;
     toml_edit::de::from_document(extracted)
         .context("invalid [tool.texv] in pyproject.toml")
         .map(Some)
@@ -341,7 +342,7 @@ fn table_from_item(item: &Item) -> Result<Table> {
         Item::Table(table) => Ok(table.clone()),
         Item::Value(Value::InlineTable(inline)) => {
             let mut table = Table::new();
-            for (key, value) in inline.iter() {
+            for (key, value) in inline {
                 table.insert(key, Item::Value(value.clone()));
             }
             Ok(table)
@@ -463,6 +464,7 @@ fn project_url(id: &str) -> Result<String> {
     Ok(format!("{OVERLEAF_GIT}{id}"))
 }
 
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
 fn looks_like_url(id: &str) -> bool {
     id.contains("://")
         || id.contains('@')
