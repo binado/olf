@@ -124,6 +124,21 @@ pub(crate) fn resolve(root: &Path, cli: Overrides<'_>) -> Result<Resolved> {
     })
 }
 
+pub(crate) fn resolve_prefix(
+    root: &Path,
+    project: Option<&str>,
+    prefix: Option<&str>,
+) -> Result<String> {
+    let loaded = load(root)?;
+    let config = loaded.map(|loaded| loaded.config).unwrap_or_default();
+    let _ = validate_shape(&config)?;
+    let selection = select(&config, project)?;
+    let raw_prefix = prefix
+        .or(selection.fields.prefix.as_deref())
+        .unwrap_or(DEFAULT_PREFIX);
+    subtree_directory(raw_prefix)
+}
+
 fn validate_cli_overrides(cli: &Overrides<'_>) -> Result<()> {
     let target_count = usize::from(cli.project_id.is_some())
         + usize::from(cli.remote.is_some())

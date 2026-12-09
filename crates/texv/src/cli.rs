@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::config::ConfigFormat;
@@ -16,7 +18,9 @@ Examples:
   texv sync --dry-run
   texv sync --push
   texv status
-  texv sync --push --prefix docs/paper"
+  texv sync --push --prefix docs/paper
+  texv artifact record paper/figures/loss.pdf --source scripts/plot.py
+  texv artifact check"
 )]
 pub struct Cli {
     /// Upstream provider (overleaf or git), overriding the config file
@@ -136,5 +140,94 @@ Exit codes:
         /// Print the report as JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Track and verify provenance of generated artifacts in texv.lock
+    Artifact {
+        #[command(subcommand)]
+        command: ArtifactCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ArtifactCommand {
+    /// Record provenance for existing artifact files under the subtree
+    Record {
+        /// Artifact file paths under the subtree
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+
+        /// Subtree path relative to the repository root (default: configured prefix, or paper)
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<String>,
+
+        /// Input source files (relative to working directory or repo root)
+        #[arg(long = "source", value_name = "PATH")]
+        sources: Vec<PathBuf>,
+
+        /// Command that produced the artifacts
+        #[arg(long, value_name = "COMMAND")]
+        command: Option<String>,
+
+        /// Optional note describing the artifacts
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+
+        /// Drop previously recorded sources when re-recording without --source
+        #[arg(long, conflicts_with = "sources")]
+        force: bool,
+    },
+    /// Run a command and record its output artifacts in texv.lock
+    Run {
+        /// Output artifact file paths under the subtree
+        #[arg(long = "out", required = true, value_name = "PATH")]
+        outs: Vec<PathBuf>,
+
+        /// Subtree path relative to the repository root (default: configured prefix, or paper)
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<String>,
+
+        /// Input source files (relative to working directory or repo root)
+        #[arg(long = "source", value_name = "PATH")]
+        sources: Vec<PathBuf>,
+
+        /// Optional note describing the artifacts
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+
+        /// Drop previously recorded sources when re-running without --source
+        #[arg(long, conflicts_with = "sources")]
+        force: bool,
+
+        /// Command and arguments to execute
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        cmd: Vec<String>,
+    },
+    /// Check recorded artifacts for staleness, drift, dirty builds, or missing files
+    Check {
+        /// Subtree path relative to the repository root (default: configured prefix, or paper)
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<String>,
+
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Exit with status 1 if any tracked artifact is not fresh
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Remove artifact entries from texv.lock
+    Remove {
+        /// Artifact paths to remove from texv.lock
+        #[arg(value_name = "PATH")]
+        paths: Vec<PathBuf>,
+
+        /// Subtree path relative to the repository root (default: configured prefix, or paper)
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<String>,
+
+        /// Remove all entries whose artifact files are missing on disk
+        #[arg(long)]
+        prune: bool,
     },
 }

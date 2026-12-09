@@ -2737,3 +2737,297 @@ base_url = \"https://overleaf.myuni.edu\"
         Some("https://overleaf.myuni.edu/abc123")
     );
 }
+
+#[test]
+fn artifact_record_check_strict_and_remove_in_standalone_repo() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path();
+    git(workspace, &["init", "-b", "main"]);
+    fs::create_dir_all(workspace.join("paper/figures")).unwrap();
+    fs::create_dir_all(workspace.join("scripts")).unwrap();
+    commit(workspace, "scripts/plot.py", "print('v1')");
+    commit(workspace, "paper/figures/loss.pdf", "pdf-v1");
+
+    // Works without texv.toml.
+    let empty_check = texv(workspace, &["artifact", "check", "--strict"]);
+    success(&empty_check);
+    assert!(stdout(&empty_check).contains("no artifacts recorded in paper/texv.lock"));
+
+    success(&texv(
+        workspace,
+        &[
+            "artifact",
+            "record",
+            "paper/figures/loss.pdf",
+            "--source",
+            "scripts/plot.py",
+            "--note",
+            "main figure",
+        ],
+    ));
+    assert!(workspace.join("paper/texv.lock").exists());
+
+    let check = texv(workspace, &["artifact", "check", "--strict", "--json"]);
+    success(&check);
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(report["total"].as_u64(), Some(1));
+    assert_eq!(report["fresh"].as_u64(), Some(1));
+    assert_eq!(report["entries"][0]["status"].as_str(), Some("fresh"));
+    assert_eq!(report["entries"][0]["dirty"].as_bool(), Some(false));
+    assert_eq!(report["entries"][0]["note"].as_str(), Some("main figure"));
+
+    // Modify source -> stale, --strict exits 1.
+    fs::write(workspace.join("scripts/plot.py"), "print('v2')").unwrap();
+    let stale = texv(workspace, &["artifact", "check", "--strict", "--json"]);
+    assert!(!stale.status.success());
+    let stale_json: serde_json::Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(stale_json["stale"].as_u64(), Some(1));
+    assert_eq!(stale_json["entries"][0]["status"].as_str(), Some("stale"));
+    assert_eq!(
+        stale_json["entries"][0]["changed_sources"][0]["reason"].as_str(),
+        Some("modified")
+    );
+
+    // Modify artifact -> drifted.
+    fs::write(workspace.join("paper/figures/loss.pdf"), "pdf-v2").unwrap();
+    let drifted = texv(workspace, &["artifact", "check", "--json"]);
+    success(&drifted);
+    let drifted_json: serde_json::Value = serde_json::from_slice(&drifted.stdout).unwrap();
+    assert_eq!(drifted_json["drifted"].as_u64(), Some(1));
+
+    // Delete artifact -> missing, then prune removes it.
+    fs::remove_file(workspace.join("paper/figures/loss.pdf")).unwrap();
+    let missing = texv(workspace, &["artifact", "check", "--strict"]);
+    assert!(!missing.status.success());
+    assert!(stdout(&missing).contains("missing\tfigures/loss.pdf"));
+
+    success(&texv(workspace, &["artifact", "remove", "--prune"]));
+    let after_prune = texv(workspace, &["artifact", "check", "--strict", "--json"]);
+    success(&after_prune);
+    let after_json: serde_json::Value = serde_json::from_slice(&after_prune.stdout).unwrap();
+    assert_eq!(after_json["total"].as_u64(), Some(0));
+}
+
+#[test]
+fn artifact_rerecord_guard_and_force_behavior() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path();
+    git(workspace, &["init", "-b", "main"]);
+    fs::create_dir_all(workspace.join("paper/figures")).unwrap();
+    fs::create_dir_all(workspace.join("scripts")).unwrap();
+    commit(workspace, "scripts/plot.py", "print(1)");
+    commit(workspace, "paper/figures/loss.pdf", "pdf-v1");
+
+    success(&texv(
+        workspace,
+        &[
+            "artifact",
+            "record",
+            "paper/figures/loss.pdf",
+            "--source",
+            "scripts/plot.py",
+        ],
+    ));
+
+    let blocked = texv(workspace, &["artifact", "record", "paper/figures/loss.pdf"]);
+    assert!(!blocked.status.success());
+    let err = stderr(&blocked);
+    assert!(err.contains("already tracks 1 source"), "{err}");
+    assert!(
+        err.contains("texv artifact record paper/figures/loss.pdf --source scripts/plot.py"),
+        "{err}"
+    );
+
+    // --force drops previously tracked sources.
+    success(&texv(
+        workspace,
+        &["artifact", "record", "paper/figures/loss.pdf", "--force"],
+    ));
+    let lock = fs::read_to_string(workspace.join("paper/texv.lock")).unwrap();
+    assert!(!lock.contains("scripts/plot.py"), "{lock}");
+}
+
+#[test]
+fn artifact_run_and_dirty_semantics() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path();
+    git(workspace, &["init", "-b", "main"]);
+    fs::create_dir_all(workspace.join("paper/figures")).unwrap();
+    fs::create_dir_all(workspace.join("scripts")).unwrap();
+    fs::create_dir_all(workspace.join("data")).unwrap();
+    commit(workspace, ".gitignore", "data/*.csv\n");
+    commit(workspace, "scripts/gen.sh", "#!/bin/sh\necho ok\n");
+    fs::write(workspace.join("data/run.csv"), "x,y\n1,2\n").unwrap();
+
+    // Failing command leaves texv.lock untouched.
+    let failed_run = texv(
+        workspace,
+        &[
+            "artifact",
+            "run",
+            "--out",
+            "paper/figures/out.txt",
+            "--",
+            "sh",
+            "-c",
+            "exit 2",
+        ],
+    );
+    assert!(!failed_run.status.success());
+    assert!(!workspace.join("paper/texv.lock").exists());
+
+    // Succeeding run with gitignored source is NOT dirty.
+    let ok_run = texv(
+        workspace,
+        &[
+            "artifact",
+            "run",
+            "--out",
+            "paper/figures/out.txt",
+            "--source",
+            "scripts/gen.sh",
+            "--source",
+            "data/run.csv",
+            "--",
+            "sh",
+            "-c",
+            "printf 'generated' > paper/figures/out.txt",
+        ],
+    );
+    success(&ok_run);
+    let check = texv(workspace, &["artifact", "check", "--strict", "--json"]);
+    success(&check);
+    let json: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(json["entries"][0]["status"].as_str(), Some("fresh"));
+    assert_eq!(json["entries"][0]["dirty"].as_bool(), Some(false));
+
+    // Re-run without --source fails BEFORE executing the command.
+    let marker = workspace.join("should_not_exist");
+    let blocked_run = texv(
+        workspace,
+        &[
+            "artifact",
+            "run",
+            "--out",
+            "paper/figures/out.txt",
+            "--",
+            "sh",
+            "-c",
+            &format!("touch {}", marker.display()),
+        ],
+    );
+    assert!(!blocked_run.status.success());
+    assert!(!marker.exists());
+
+    // Uncommitted edit to tracked source marks artifact dirty-built.
+    fs::write(workspace.join("scripts/gen.sh"), "#!/bin/sh\necho dirty\n").unwrap();
+    success(&texv(
+        workspace,
+        &[
+            "artifact",
+            "record",
+            "paper/figures/out.txt",
+            "--source",
+            "scripts/gen.sh",
+        ],
+    ));
+    let dirty_check = texv(workspace, &["artifact", "check", "--json"]);
+    success(&dirty_check);
+    let dirty_json: serde_json::Value = serde_json::from_slice(&dirty_check.stdout).unwrap();
+    assert_eq!(dirty_json["entries"][0]["status"].as_str(), Some("dirty"));
+    assert_eq!(dirty_json["entries"][0]["dirty"].as_bool(), Some(true));
+}
+
+#[test]
+fn artifact_works_from_subdirectory_with_projects_and_rejects_upstream_flags() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path();
+    git(workspace, &["init", "-b", "main"]);
+    fs::create_dir_all(workspace.join("thesis/figs")).unwrap();
+    fs::create_dir_all(workspace.join("scripts")).unwrap();
+    commit(
+        workspace,
+        "texv.toml",
+        "\
+[projects.thesis]
+provider = \"git\"
+remote = \"origin\"
+prefix = \"thesis\"
+",
+    );
+    commit(workspace, "scripts/plot.py", "print(1)");
+    commit(workspace, "thesis/figs/fig1.pdf", "pdf");
+
+    // Running inside thesis/ resolves paths relative to cwd.
+    let output = texv(
+        &workspace.join("thesis"),
+        &[
+            "artifact",
+            "record",
+            "figs/fig1.pdf",
+            "--source",
+            "../scripts/plot.py",
+        ],
+    );
+    success(&output);
+    assert!(workspace.join("thesis/texv.lock").exists());
+
+    // Remove by relative key works even after deletion.
+    fs::remove_file(workspace.join("thesis/figs/fig1.pdf")).unwrap();
+    success(&texv(workspace, &["artifact", "remove", "figs/fig1.pdf"]));
+
+    // Rejects upstream-only flags.
+    let bad = texv(workspace, &["artifact", "check", "--remote", "origin"]);
+    assert!(!bad.status.success());
+    assert!(stderr(&bad).contains("upstream flags"));
+}
+
+#[test]
+fn status_and_sync_push_integrate_artifact_provenance() {
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&texv(workspace, &["init"]));
+
+    // Without texv.lock, status --json omits `artifacts`.
+    let clean_status = texv(workspace, &["status", "--json"]);
+    success(&clean_status);
+    let clean_json: serde_json::Value = serde_json::from_slice(&clean_status.stdout).unwrap();
+    assert!(clean_json.get("artifacts").is_none());
+
+    fs::create_dir_all(workspace.join("paper/figures")).unwrap();
+    fs::create_dir_all(workspace.join("scripts")).unwrap();
+    commit(workspace, "scripts/plot.py", "print(1)");
+    commit(workspace, "paper/figures/fig.pdf", "v1");
+    success(&texv(
+        workspace,
+        &[
+            "artifact",
+            "record",
+            "paper/figures/fig.pdf",
+            "--source",
+            "scripts/plot.py",
+        ],
+    ));
+    git(workspace, &["add", "paper/texv.lock"]);
+    git(workspace, &["commit", "-m", "Record artifact provenance"]);
+
+    // Modify source so artifact is stale.
+    commit(workspace, "scripts/plot.py", "print(2)");
+
+    let status = texv(workspace, &["status", "--json"]);
+    success(&status);
+    let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(json["artifacts"]["total"].as_u64(), Some(1));
+    assert_eq!(json["artifacts"]["stale"].as_u64(), Some(1));
+    assert_eq!(
+        json["artifacts"]["issues"][0]["path"].as_str(),
+        Some("figures/fig.pdf")
+    );
+
+    // sync --push warns on stderr but still pushes texv.lock to upstream.
+    let push = texv(workspace, &["sync", "--push"]);
+    success(&push);
+    assert!(stderr(&push).contains("non-fresh artifacts (1 stale)"));
+    let remote_lock = git(&repos.remote, &["show", "main:texv.lock"]);
+    assert!(remote_lock.contains("figures/fig.pdf"));
+}
