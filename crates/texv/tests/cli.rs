@@ -3031,3 +3031,118 @@ fn status_and_sync_push_integrate_artifact_provenance() {
     let remote_lock = git(&repos.remote, &["show", "main:texv.lock"]);
     assert!(remote_lock.contains("figures/fig.pdf"));
 }
+
+#[test]
+fn artifact_provenance_dag_propagates_staleness_and_rejects_cycles() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path();
+    git(workspace, &["init", "-b", "main"]);
+    fs::create_dir_all(workspace.join("paper")).unwrap();
+    fs::create_dir_all(workspace.join("scripts")).unwrap();
+    commit(workspace, "scripts/sim.py", "print('v1')");
+    commit(workspace, "paper/z_summary.csv", "summary-v1");
+    commit(workspace, "paper/a_plot.pdf", "plot-v1");
+
+    success(&texv(
+        workspace,
+        &[
+            "artifact",
+            "record",
+            "paper/z_summary.csv",
+            "--source",
+            "scripts/sim.py",
+        ],
+    ));
+    success(&texv(
+        workspace,
+        &[
+            "artifact",
+            "record",
+            "paper/a_plot.pdf",
+            "--source",
+            "paper/z_summary.csv",
+        ],
+    ));
+
+    let fresh = texv(workspace, &["artifact", "check", "--strict", "--json"]);
+    success(&fresh);
+    let fresh_json: serde_json::Value = serde_json::from_slice(&fresh.stdout).unwrap();
+    assert_eq!(fresh_json["fresh"].as_u64(), Some(2));
+    assert!(fresh_json.get("rebuild_order").is_none());
+
+    // Editing the root script marks both the intermediate and downstream artifacts stale.
+    fs::write(workspace.join("scripts/sim.py"), "print('v2')").unwrap();
+    let stale_json_out = texv(workspace, &["artifact", "check", "--strict", "--json"]);
+    assert!(!stale_json_out.status.success());
+    let stale_json: serde_json::Value = serde_json::from_slice(&stale_json_out.stdout).unwrap();
+    assert_eq!(stale_json["stale"].as_u64(), Some(2));
+    assert_eq!(
+        stale_json["rebuild_order"],
+        serde_json::json!(["z_summary.csv", "a_plot.pdf"])
+    );
+    let plot = stale_json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"].as_str() == Some("a_plot.pdf"))
+        .unwrap();
+    assert_eq!(plot["status"].as_str(), Some("stale"));
+    assert_eq!(
+        plot["changed_sources"][0]["path"].as_str(),
+        Some("paper/z_summary.csv")
+    );
+    assert_eq!(plot["changed_sources"][0]["reason"].as_str(), Some("stale"));
+
+    let stale_text = texv(workspace, &["artifact", "check"]);
+    success(&stale_text);
+    assert!(stdout(&stale_text).contains("rebuild-order: z_summary.csv, a_plot.pdf"));
+
+    // Reject self-dependency.
+    let self_cycle = texv(
+        workspace,
+        &[
+            "artifact",
+            "record",
+            "paper/a_plot.pdf",
+            "--source",
+            "paper/a_plot.pdf",
+        ],
+    );
+    assert!(!self_cycle.status.success());
+    assert!(stderr(&self_cycle).contains("cannot list itself as a source"));
+
+    // Reject a cycle closed via `record`.
+    let record_cycle = texv(
+        workspace,
+        &[
+            "artifact",
+            "record",
+            "paper/z_summary.csv",
+            "--source",
+            "paper/a_plot.pdf",
+        ],
+    );
+    assert!(!record_cycle.status.success());
+    assert!(stderr(&record_cycle).contains("provenance dependency cycle detected"));
+
+    // Reject a cycle via `run` BEFORE executing the command.
+    let marker = workspace.join("cycle_marker");
+    let run_cycle = texv(
+        workspace,
+        &[
+            "artifact",
+            "run",
+            "--out",
+            "paper/z_summary.csv",
+            "--source",
+            "paper/a_plot.pdf",
+            "--",
+            "sh",
+            "-c",
+            &format!("touch {}", marker.display()),
+        ],
+    );
+    assert!(!run_cycle.status.success());
+    assert!(stderr(&run_cycle).contains("provenance dependency cycle detected"));
+    assert!(!marker.exists());
+}

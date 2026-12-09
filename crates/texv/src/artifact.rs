@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fmt::{self, Write as _},
     fs::{self, File},
     io::{ErrorKind, Read},
@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use dagr::{Dag, Node, WouldCycle};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -89,6 +90,9 @@ impl fmt::Display for ArtifactStatus {
 pub(crate) enum SourceChangeReason {
     Modified,
     Missing,
+    Stale,
+    Drifted,
+    Dirty,
 }
 
 impl SourceChangeReason {
@@ -96,7 +100,17 @@ impl SourceChangeReason {
         match self {
             Self::Modified => "modified",
             Self::Missing => "missing",
+            Self::Stale => "stale",
+            Self::Drifted => "drifted",
+            Self::Dirty => "dirty",
         }
+    }
+
+    fn invalidates_artifact(self) -> bool {
+        matches!(
+            self,
+            Self::Modified | Self::Missing | Self::Stale | Self::Drifted
+        )
     }
 }
 
@@ -159,6 +173,10 @@ pub(crate) struct ArtifactReport {
     pub(crate) drifted: usize,
     pub(crate) dirty: usize,
     pub(crate) missing: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) rebuild_order: Vec<String>,
+    #[serde(skip)]
+    has_rebuild_dependencies: bool,
     pub(crate) entries: Vec<ArtifactCheckEntry>,
 }
 
@@ -173,6 +191,8 @@ impl ArtifactReport {
             drifted: 0,
             dirty: 0,
             missing: 0,
+            rebuild_order: Vec::new(),
+            has_rebuild_dependencies: false,
             entries: Vec::new(),
         }
     }
@@ -206,6 +226,9 @@ impl ArtifactReport {
         let mut out = String::new();
         let _ = writeln!(out, "lockfile: {}", self.lockfile);
         let _ = writeln!(out, "summary: {}", self.summary().counts_line());
+        if self.has_rebuild_dependencies && !self.rebuild_order.is_empty() {
+            let _ = writeln!(out, "rebuild-order: {}", self.rebuild_order.join(", "));
+        }
         for entry in &self.entries {
             let short_rev = &entry.git_rev[..entry.git_rev.len().min(7)];
             let _ = write!(
@@ -234,13 +257,21 @@ impl ArtifactReport {
     }
 
     pub(crate) fn summary(&self) -> ArtifactSummary {
-        let issues = self
+        let status_by_path: HashMap<&str, ArtifactStatus> = self
             .entries
             .iter()
-            .filter(|entry| entry.status != ArtifactStatus::Fresh)
-            .map(|entry| ArtifactIssue {
-                path: entry.path.clone(),
-                status: entry.status,
+            .map(|entry| (entry.path.as_str(), entry.status))
+            .collect();
+        let issues = self
+            .rebuild_order
+            .iter()
+            .filter_map(|path| {
+                status_by_path
+                    .get(path.as_str())
+                    .map(|&status| ArtifactIssue {
+                        path: path.clone(),
+                        status,
+                    })
             })
             .collect();
         ArtifactSummary {
@@ -301,7 +332,7 @@ pub(crate) fn load_lockfile(root: &Path, prefix: &str) -> Result<Option<Lockfile
     };
     let lockfile: Lockfile =
         toml_edit::de::from_str(&raw).with_context(|| format!("invalid {}", path.display()))?;
-    validate_lockfile(&lockfile).with_context(|| format!("invalid {}", path.display()))?;
+    validate_lockfile(prefix, &lockfile).with_context(|| format!("invalid {}", path.display()))?;
     Ok(Some(lockfile))
 }
 
@@ -313,7 +344,7 @@ pub(crate) fn save_lockfile(root: &Path, prefix: &str, lockfile: &Lockfile) -> R
         entry.sources.sort_by(|a, b| a.path.cmp(&b.path));
         entry.sources.dedup_by(|a, b| a.path == b.path);
     }
-    validate_lockfile(&sorted)?;
+    validate_lockfile(prefix, &sorted)?;
 
     let mut doc = DocumentMut::new();
     doc.insert("version", toml_edit::value(i64::from(sorted.version)));
@@ -360,7 +391,7 @@ pub(crate) fn save_lockfile(root: &Path, prefix: &str, lockfile: &Lockfile) -> R
     fs::write(&path, contents).with_context(|| format!("could not write {}", path.display()))
 }
 
-pub(crate) fn validate_lockfile(lockfile: &Lockfile) -> Result<()> {
+pub(crate) fn validate_lockfile(prefix: &str, lockfile: &Lockfile) -> Result<()> {
     ensure!(
         lockfile.version == LOCKFILE_VERSION,
         "unsupported lockfile version {}; expected {LOCKFILE_VERSION}",
@@ -406,6 +437,40 @@ pub(crate) fn validate_lockfile(lockfile: &Lockfile) -> Result<()> {
             );
         }
     }
+    let _ = ProvenanceGraph::from_lockfile(prefix, lockfile)?;
+    Ok(())
+}
+
+pub(crate) fn validate_proposed_dependencies(
+    prefix: &str,
+    lockfile: &Lockfile,
+    artifact_paths: &[String],
+    source_paths: &[String],
+) -> Result<()> {
+    let replaced: HashSet<&str> = artifact_paths.iter().map(String::as_str).collect();
+    let mut specs: Vec<(Option<usize>, String, Vec<&str>)> = Vec::new();
+    for entry in &lockfile.artifact {
+        if replaced.contains(entry.path.as_str()) {
+            continue;
+        }
+        specs.push((
+            None,
+            artifact_repo_path(prefix, &entry.path),
+            entry
+                .sources
+                .iter()
+                .map(|source| source.path.as_str())
+                .collect(),
+        ));
+    }
+    for path in artifact_paths {
+        specs.push((
+            None,
+            artifact_repo_path(prefix, path),
+            source_paths.iter().map(String::as_str).collect(),
+        ));
+    }
+    let _ = ProvenanceGraph::build(specs)?;
     Ok(())
 }
 
@@ -563,14 +628,12 @@ pub(crate) fn resolve_remove_key(
     input: &Path,
     lockfile: &Lockfile,
 ) -> Result<String> {
-    if !input.is_absolute() {
-        if let Ok(normalized) = normalize_lexical(input) {
-            if let Ok(direct) = path_to_posix(&normalized) {
-                if lockfile.artifact.iter().any(|entry| entry.path == direct) {
-                    return Ok(direct);
-                }
-            }
-        }
+    if !input.is_absolute()
+        && let Ok(normalized) = normalize_lexical(input)
+        && let Ok(direct) = path_to_posix(&normalized)
+        && lockfile.artifact.iter().any(|entry| entry.path == direct)
+    {
+        return Ok(direct);
     }
     let canon_root = canonical_root(root)?;
     let canon_cwd = canonical_cwd(cwd)?;
@@ -693,10 +756,312 @@ fn format_rerecord_suggestion(
     parts.join(" ")
 }
 
+#[derive(Clone, Debug)]
+struct ProvenanceNode {
+    repo_path: String,
+    artifact_index: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct ProvenanceGraph {
+    dag: Dag,
+    nodes: Vec<ProvenanceNode>,
+}
+
+impl ProvenanceGraph {
+    fn from_lockfile(prefix: &str, lockfile: &Lockfile) -> Result<Self> {
+        let specs = lockfile.artifact.iter().enumerate().map(|(index, entry)| {
+            (
+                Some(index),
+                artifact_repo_path(prefix, &entry.path),
+                entry.sources.iter().map(|source| source.path.as_str()),
+            )
+        });
+        Self::build(specs)
+    }
+
+    fn build<'a, I, S>(specs: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (Option<usize>, String, S)>,
+        S: IntoIterator<Item = &'a str>,
+    {
+        let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+        let mut all_paths = BTreeSet::new();
+        let mut artifact_indices: HashMap<String, usize> = HashMap::new();
+
+        for (artifact_index, repo_path, sources) in specs {
+            all_paths.insert(repo_path.clone());
+            if let Some(index) = artifact_index {
+                artifact_indices.insert(repo_path.clone(), index);
+            }
+            let mut source_paths: Vec<String> = sources.into_iter().map(str::to_owned).collect();
+            source_paths.sort();
+            source_paths.dedup();
+            for source in &source_paths {
+                all_paths.insert(source.clone());
+            }
+            entries.push((repo_path, source_paths));
+        }
+
+        let mut nodes = Vec::with_capacity(all_paths.len());
+        let mut by_repo_path = HashMap::with_capacity(all_paths.len());
+        for (index, repo_path) in all_paths.into_iter().enumerate() {
+            let node = Node::new(index);
+            let artifact_index = artifact_indices.get(&repo_path).copied();
+            by_repo_path.insert(repo_path.clone(), node);
+            nodes.push(ProvenanceNode {
+                repo_path,
+                artifact_index,
+            });
+        }
+
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut dag = Dag::with_nodes(nodes.len());
+        for (artifact_path, source_paths) in entries {
+            let child = by_repo_path[&artifact_path];
+            for source_path in source_paths {
+                let parent = by_repo_path[&source_path];
+                if let Err(WouldCycle { parent, child }) = dag.add_edge(parent, child) {
+                    if parent == child {
+                        bail!(
+                            "artifact '{}' cannot list itself as a source",
+                            nodes[child.index()].repo_path
+                        );
+                    }
+                    let cycle = describe_cycle(&dag, &nodes, parent, child);
+                    bail!("provenance dependency cycle detected: {cycle}");
+                }
+            }
+        }
+
+        Ok(Self { dag, nodes })
+    }
+
+    fn repo_path(&self, node: Node) -> &str {
+        &self.nodes[node.index()].repo_path
+    }
+
+    fn artifact_index(&self, node: Node) -> Option<usize> {
+        self.nodes[node.index()].artifact_index
+    }
+}
+
+fn artifact_repo_path(prefix: &str, artifact_path: &str) -> String {
+    format!("{prefix}/{artifact_path}")
+}
+
+fn describe_cycle(dag: &Dag, nodes: &[ProvenanceNode], parent: Node, child: Node) -> String {
+    let mut prev: Vec<Option<Node>> = vec![None; dag.len()];
+    let mut visited = vec![false; dag.len()];
+    let mut queue = VecDeque::new();
+    visited[child.index()] = true;
+    queue.push_back(child);
+
+    while let Some(current) = queue.pop_front() {
+        if current == parent {
+            break;
+        }
+        for next in dag.children(current) {
+            if !visited[next.index()] {
+                visited[next.index()] = true;
+                prev[next.index()] = Some(current);
+                queue.push_back(next);
+            }
+        }
+    }
+
+    let mut path = Vec::new();
+    let mut cursor = Some(parent);
+    while let Some(node) = cursor {
+        path.push(node);
+        if node == child {
+            break;
+        }
+        cursor = prev[node.index()];
+    }
+    if path.last() != Some(&child) {
+        return format!(
+            "{} -> {}",
+            nodes[parent.index()].repo_path,
+            nodes[child.index()].repo_path
+        );
+    }
+    path.reverse();
+    path.push(child);
+
+    path.into_iter()
+        .map(|node| nodes[node.index()].repo_path.as_str())
+        .collect::<Vec<_>>()
+        .join(" -> ")
+}
+
+enum DiskFile {
+    Present(String),
+    Missing,
+}
+
+fn inspect_disk_files(root: &Path, graph: &ProvenanceGraph) -> Result<Vec<DiskFile>> {
+    let mut files = Vec::with_capacity(graph.dag.len());
+    for node in graph.dag.nodes() {
+        let repo_path = graph.repo_path(node);
+        let full_path = root.join(repo_path);
+        let kind = if graph.artifact_index(node).is_some() {
+            "artifact"
+        } else {
+            "source"
+        };
+        let state = match fs::metadata(&full_path) {
+            Ok(meta) if meta.is_file() => DiskFile::Present(hash_file_sha256(&full_path)?),
+            Ok(_) => DiskFile::Missing,
+            Err(error) if error.kind() == ErrorKind::NotFound => DiskFile::Missing,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not inspect {kind} '{repo_path}'"));
+            }
+        };
+        files.push(state);
+    }
+    Ok(files)
+}
+
+fn evaluate_artifact_node(
+    graph: &ProvenanceGraph,
+    disk_files: &[DiskFile],
+    node_status: &[Option<ArtifactStatus>],
+    node: Node,
+    entry: &ArtifactEntry,
+) -> ArtifactCheckEntry {
+    let recorded_sources: HashMap<&str, &str> = entry
+        .sources
+        .iter()
+        .map(|source| (source.path.as_str(), source.sha256.as_str()))
+        .collect();
+
+    let mut changed_sources = Vec::new();
+    for parent in graph.dag.parents(node) {
+        let source_path = graph.repo_path(parent);
+        let Some(&recorded_sha256) = recorded_sources.get(source_path) else {
+            continue;
+        };
+        match &disk_files[parent.index()] {
+            DiskFile::Missing => {
+                changed_sources.push(SourceChange {
+                    path: source_path.to_owned(),
+                    reason: SourceChangeReason::Missing,
+                });
+            }
+            DiskFile::Present(current_hash) if current_hash != recorded_sha256 => {
+                changed_sources.push(SourceChange {
+                    path: source_path.to_owned(),
+                    reason: SourceChangeReason::Modified,
+                });
+            }
+            DiskFile::Present(_) => match node_status[parent.index()] {
+                Some(ArtifactStatus::Stale) => {
+                    changed_sources.push(SourceChange {
+                        path: source_path.to_owned(),
+                        reason: SourceChangeReason::Stale,
+                    });
+                }
+                Some(ArtifactStatus::Drifted) => {
+                    changed_sources.push(SourceChange {
+                        path: source_path.to_owned(),
+                        reason: SourceChangeReason::Drifted,
+                    });
+                }
+                Some(ArtifactStatus::Dirty) => {
+                    changed_sources.push(SourceChange {
+                        path: source_path.to_owned(),
+                        reason: SourceChangeReason::Dirty,
+                    });
+                }
+                Some(ArtifactStatus::Fresh | ArtifactStatus::Missing) | None => {}
+            },
+        }
+    }
+
+    let has_stale_source = changed_sources
+        .iter()
+        .any(|change| change.reason.invalidates_artifact());
+    let has_dirty_source = changed_sources
+        .iter()
+        .any(|change| change.reason == SourceChangeReason::Dirty);
+
+    let status = match &disk_files[node.index()] {
+        DiskFile::Missing => ArtifactStatus::Missing,
+        DiskFile::Present(current_hash) if current_hash != &entry.sha256 => ArtifactStatus::Drifted,
+        DiskFile::Present(_) if has_stale_source => ArtifactStatus::Stale,
+        DiskFile::Present(_) if entry.dirty || has_dirty_source => ArtifactStatus::Dirty,
+        DiskFile::Present(_) => ArtifactStatus::Fresh,
+    };
+
+    ArtifactCheckEntry {
+        path: entry.path.clone(),
+        status,
+        sha256: entry.sha256.clone(),
+        git_rev: entry.git_rev.clone(),
+        dirty: entry.dirty,
+        generated_at: entry.generated_at,
+        command: entry.command.clone(),
+        note: entry.note.clone(),
+        changed_sources,
+    }
+}
+
+fn compute_rebuild_order(
+    graph: &ProvenanceGraph,
+    lockfile: &Lockfile,
+    node_status: &[Option<ArtifactStatus>],
+) -> (Vec<String>, bool) {
+    let non_fresh_nodes: Vec<Node> = graph
+        .dag
+        .nodes()
+        .filter(|&node| {
+            graph.artifact_index(node).is_some()
+                && node_status[node.index()].is_some_and(|status| status != ArtifactStatus::Fresh)
+        })
+        .collect();
+    let (affected_sub, old_nodes) = graph.dag.subgraph(non_fresh_nodes);
+    let has_rebuild_dependencies = affected_sub.edges().next().is_some();
+    let rebuild_order = affected_sub
+        .topological()
+        .filter_map(|sub_node| {
+            let original = old_nodes[sub_node.index()];
+            let artifact_idx = graph.artifact_index(original)?;
+            Some(lockfile.artifact[artifact_idx].path.clone())
+        })
+        .collect();
+    (rebuild_order, has_rebuild_dependencies)
+}
+
 pub(crate) fn check_artifacts(root: &Path, prefix: &str) -> Result<Option<ArtifactReport>> {
     let Some(lockfile) = load_lockfile(root, prefix)? else {
         return Ok(None);
     };
+    let graph = ProvenanceGraph::from_lockfile(prefix, &lockfile)?;
+    let disk_files = inspect_disk_files(root, &graph)?;
+
+    let mut evaluated: Vec<Option<ArtifactCheckEntry>> = vec![None; lockfile.artifact.len()];
+    let mut node_status: Vec<Option<ArtifactStatus>> = vec![None; graph.dag.len()];
+
+    for node in graph.dag.topological() {
+        let Some(artifact_idx) = graph.artifact_index(node) else {
+            continue;
+        };
+        let check_entry = evaluate_artifact_node(
+            &graph,
+            &disk_files,
+            &node_status,
+            node,
+            &lockfile.artifact[artifact_idx],
+        );
+        node_status[node.index()] = Some(check_entry.status);
+        evaluated[artifact_idx] = Some(check_entry);
+    }
+
+    let (rebuild_order, has_rebuild_dependencies) =
+        compute_rebuild_order(&graph, &lockfile, &node_status);
+
     let mut entries = Vec::with_capacity(lockfile.artifact.len());
     let mut fresh = 0;
     let mut stale = 0;
@@ -704,8 +1069,7 @@ pub(crate) fn check_artifacts(root: &Path, prefix: &str) -> Result<Option<Artifa
     let mut dirty = 0;
     let mut missing = 0;
 
-    for item in lockfile.artifact {
-        let entry = evaluate_entry(root, prefix, item)?;
+    for entry in evaluated.into_iter().flatten() {
         match entry.status {
             ArtifactStatus::Fresh => fresh += 1,
             ArtifactStatus::Stale => stale += 1,
@@ -725,76 +1089,10 @@ pub(crate) fn check_artifacts(root: &Path, prefix: &str) -> Result<Option<Artifa
         drifted,
         dirty,
         missing,
+        rebuild_order,
+        has_rebuild_dependencies,
         entries,
     }))
-}
-
-fn evaluate_entry(root: &Path, prefix: &str, entry: ArtifactEntry) -> Result<ArtifactCheckEntry> {
-    let mut changed_sources = Vec::new();
-    for source in &entry.sources {
-        let source_path = root.join(&source.path);
-        match fs::metadata(&source_path) {
-            Ok(meta) if meta.is_file() => {
-                let current_hash = hash_file_sha256(&source_path)?;
-                if current_hash != source.sha256 {
-                    changed_sources.push(SourceChange {
-                        path: source.path.clone(),
-                        reason: SourceChangeReason::Modified,
-                    });
-                }
-            }
-            Ok(_) => {
-                changed_sources.push(SourceChange {
-                    path: source.path.clone(),
-                    reason: SourceChangeReason::Missing,
-                });
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                changed_sources.push(SourceChange {
-                    path: source.path.clone(),
-                    reason: SourceChangeReason::Missing,
-                });
-            }
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("could not inspect source '{}'", source.path));
-            }
-        }
-    }
-
-    let artifact_path = root.join(prefix).join(&entry.path);
-    let status = match fs::metadata(&artifact_path) {
-        Ok(meta) if meta.is_file() => {
-            let current_hash = hash_file_sha256(&artifact_path)?;
-            if current_hash != entry.sha256 {
-                ArtifactStatus::Drifted
-            } else if !changed_sources.is_empty() {
-                ArtifactStatus::Stale
-            } else if entry.dirty {
-                ArtifactStatus::Dirty
-            } else {
-                ArtifactStatus::Fresh
-            }
-        }
-        Ok(_) => ArtifactStatus::Missing,
-        Err(error) if error.kind() == ErrorKind::NotFound => ArtifactStatus::Missing,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("could not inspect artifact '{}'", entry.path));
-        }
-    };
-
-    Ok(ArtifactCheckEntry {
-        path: entry.path,
-        status,
-        sha256: entry.sha256,
-        git_rev: entry.git_rev,
-        dirty: entry.dirty,
-        generated_at: entry.generated_at,
-        command: entry.command,
-        note: entry.note,
-        changed_sources,
-    })
 }
 
 pub(crate) fn upsert_entries(lockfile: &mut Lockfile, entries: Vec<ArtifactEntry>) {
@@ -821,6 +1119,7 @@ mod tests {
     use super::{
         ArtifactEntry, ArtifactStatus, Lockfile, RerecordAction, SourceChangeReason, SourceEntry,
         check_artifacts, check_rerecord_guard, hash_file_sha256, load_lockfile, save_lockfile,
+        validate_proposed_dependencies,
     };
 
     fn sample_oid() -> String {
@@ -1042,5 +1341,306 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn rejects_cyclic_lockfiles_and_proposed_cycles() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("paper")).unwrap();
+        let lock_path = root.join("paper/texv.lock");
+
+        let self_loop = "\
+version = 1
+[[artifact]]
+path = \"figures/a.pdf\"
+sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"
+git_rev = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"
+dirty = false
+generated_at = \"2026-12-09T14:30:00Z\"
+[[artifact.sources]]
+path = \"paper/figures/a.pdf\"
+sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"
+";
+        fs::write(&lock_path, self_loop).unwrap();
+        let err = load_lockfile(root, "paper").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("cannot list itself as a source"),
+            "{err:#}"
+        );
+
+        let three_cycle = "\
+version = 1
+[[artifact]]
+path = \"a.csv\"
+sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"
+git_rev = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"
+dirty = false
+generated_at = \"2026-12-09T14:30:00Z\"
+[[artifact.sources]]
+path = \"paper/b.csv\"
+sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"
+
+[[artifact]]
+path = \"b.csv\"
+sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"
+git_rev = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"
+dirty = false
+generated_at = \"2026-12-09T14:30:00Z\"
+[[artifact.sources]]
+path = \"paper/c.csv\"
+sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"
+
+[[artifact]]
+path = \"c.csv\"
+sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"
+git_rev = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"
+dirty = false
+generated_at = \"2026-12-09T14:30:00Z\"
+[[artifact.sources]]
+path = \"paper/a.csv\"
+sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"
+";
+        fs::write(&lock_path, three_cycle).unwrap();
+        let err = load_lockfile(root, "paper").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("provenance dependency cycle detected"),
+            "{message}"
+        );
+        assert!(
+            message.contains("paper/c.csv -> paper/b.csv -> paper/a.csv -> paper/c.csv"),
+            "{message}"
+        );
+
+        let existing = Lockfile {
+            version: 1,
+            artifact: vec![ArtifactEntry {
+                path: "a.csv".to_owned(),
+                sha256: "0".repeat(64),
+                git_rev: sample_oid(),
+                dirty: false,
+                generated_at: sample_timestamp(),
+                command: None,
+                note: None,
+                sources: vec![SourceEntry {
+                    path: "paper/b.csv".to_owned(),
+                    sha256: "0".repeat(64),
+                }],
+            }],
+        };
+        let err = validate_proposed_dependencies(
+            "paper",
+            &existing,
+            &["b.csv".to_owned()],
+            &["paper/a.csv".to_owned()],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("paper/b.csv -> paper/a.csv -> paper/b.csv"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn check_propagates_staleness_and_orders_rebuild_topologically() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("paper")).unwrap();
+        fs::create_dir_all(root.join("scripts")).unwrap();
+
+        let sim = root.join("scripts/sim.py");
+        let summary = root.join("paper/z_summary.csv");
+        let figure = root.join("paper/a_plot.pdf");
+        fs::write(&sim, b"sim-v1").unwrap();
+        fs::write(&summary, b"summary-v1").unwrap();
+        fs::write(&figure, b"plot-v1").unwrap();
+
+        let lockfile = Lockfile {
+            version: 1,
+            artifact: vec![
+                ArtifactEntry {
+                    path: "z_summary.csv".to_owned(),
+                    sha256: hash_file_sha256(&summary).unwrap(),
+                    git_rev: sample_oid(),
+                    dirty: false,
+                    generated_at: sample_timestamp(),
+                    command: None,
+                    note: None,
+                    sources: vec![SourceEntry {
+                        path: "scripts/sim.py".to_owned(),
+                        sha256: hash_file_sha256(&sim).unwrap(),
+                    }],
+                },
+                ArtifactEntry {
+                    path: "a_plot.pdf".to_owned(),
+                    sha256: hash_file_sha256(&figure).unwrap(),
+                    git_rev: sample_oid(),
+                    dirty: false,
+                    generated_at: sample_timestamp(),
+                    command: None,
+                    note: None,
+                    sources: vec![SourceEntry {
+                        path: "paper/z_summary.csv".to_owned(),
+                        sha256: hash_file_sha256(&summary).unwrap(),
+                    }],
+                },
+            ],
+        };
+        save_lockfile(root, "paper", &lockfile).unwrap();
+
+        let fresh = check_artifacts(root, "paper").unwrap().unwrap();
+        assert_eq!(fresh.fresh, 2);
+        assert_eq!(fresh.rebuild_order, Vec::<String>::new());
+
+        fs::write(&sim, b"sim-v2").unwrap();
+        let report = check_artifacts(root, "paper").unwrap().unwrap();
+        assert_eq!(report.stale, 2);
+        assert_eq!(report.rebuild_order, vec!["z_summary.csv", "a_plot.pdf"]);
+        assert_eq!(
+            report
+                .summary()
+                .issues
+                .iter()
+                .map(|issue| issue.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["z_summary.csv", "a_plot.pdf"]
+        );
+        let plot_entry = report
+            .entries
+            .iter()
+            .find(|entry| entry.path == "a_plot.pdf")
+            .unwrap();
+        assert_eq!(plot_entry.status, ArtifactStatus::Stale);
+        assert_eq!(plot_entry.changed_sources.len(), 1);
+        assert_eq!(plot_entry.changed_sources[0].path, "paper/z_summary.csv");
+        assert_eq!(
+            plot_entry.changed_sources[0].reason,
+            SourceChangeReason::Stale
+        );
+        let text = report.to_text();
+        assert!(
+            text.contains("rebuild-order: z_summary.csv, a_plot.pdf"),
+            "{text}"
+        );
+    }
+
+    fn sample_entry(
+        path: &str,
+        sha256: String,
+        dirty: bool,
+        sources: Vec<SourceEntry>,
+    ) -> ArtifactEntry {
+        ArtifactEntry {
+            path: path.to_owned(),
+            sha256,
+            git_rev: sample_oid(),
+            dirty,
+            generated_at: sample_timestamp(),
+            command: None,
+            note: None,
+            sources,
+        }
+    }
+
+    #[test]
+    fn check_propagates_dirty_and_drifted_upstream_in_diamond() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("paper")).unwrap();
+        fs::create_dir_all(root.join("data")).unwrap();
+
+        let raw = root.join("data/raw.csv");
+        let left = root.join("paper/left.csv");
+        let right = root.join("paper/right.csv");
+        let combined = root.join("paper/combined.pdf");
+        fs::write(&raw, b"raw-v1").unwrap();
+        fs::write(&left, b"left-v1").unwrap();
+        fs::write(&right, b"right-v1").unwrap();
+        fs::write(&combined, b"combined-v1").unwrap();
+
+        let raw_hash = hash_file_sha256(&raw).unwrap();
+        let left_hash = hash_file_sha256(&left).unwrap();
+        let right_hash = hash_file_sha256(&right).unwrap();
+        let combined_hash = hash_file_sha256(&combined).unwrap();
+
+        let make_lockfile = |left_dirty: bool, left_sha: String, combined_left_sha: String| {
+            let raw_src = vec![SourceEntry {
+                path: "data/raw.csv".to_owned(),
+                sha256: raw_hash.clone(),
+            }];
+            Lockfile {
+                version: 1,
+                artifact: vec![
+                    sample_entry("left.csv", left_sha, left_dirty, raw_src.clone()),
+                    sample_entry("right.csv", right_hash.clone(), false, raw_src),
+                    sample_entry(
+                        "combined.pdf",
+                        combined_hash.clone(),
+                        false,
+                        vec![
+                            SourceEntry {
+                                path: "paper/left.csv".to_owned(),
+                                sha256: combined_left_sha,
+                            },
+                            SourceEntry {
+                                path: "paper/right.csv".to_owned(),
+                                sha256: right_hash.clone(),
+                            },
+                        ],
+                    ),
+                ],
+            }
+        };
+
+        // Upstream dirty propagates to combined.pdf.
+        save_lockfile(
+            root,
+            "paper",
+            &make_lockfile(true, left_hash.clone(), left_hash.clone()),
+        )
+        .unwrap();
+        let dirty_report = check_artifacts(root, "paper").unwrap().unwrap();
+        assert_eq!(dirty_report.fresh, 1);
+        assert_eq!(dirty_report.dirty, 2);
+        assert_eq!(dirty_report.rebuild_order, vec!["left.csv", "combined.pdf"]);
+        let combined_entry = dirty_report
+            .entries
+            .iter()
+            .find(|entry| entry.path == "combined.pdf")
+            .unwrap();
+        assert_eq!(combined_entry.status, ArtifactStatus::Dirty);
+        assert_eq!(combined_entry.changed_sources.len(), 1);
+        assert_eq!(
+            combined_entry.changed_sources[0].reason,
+            SourceChangeReason::Dirty
+        );
+
+        // Upstream drifted (even when downstream was recorded against the drifted bytes) marks downstream stale.
+        fs::write(&left, b"left-drifted").unwrap();
+        let drifted_left_hash = hash_file_sha256(&left).unwrap();
+        save_lockfile(
+            root,
+            "paper",
+            &make_lockfile(false, left_hash, drifted_left_hash),
+        )
+        .unwrap();
+        let drifted_report = check_artifacts(root, "paper").unwrap().unwrap();
+        let combined_entry = drifted_report
+            .entries
+            .iter()
+            .find(|entry| entry.path == "combined.pdf")
+            .unwrap();
+        assert_eq!(combined_entry.status, ArtifactStatus::Stale);
+        assert_eq!(combined_entry.changed_sources.len(), 1);
+        assert_eq!(
+            combined_entry.changed_sources[0].reason,
+            SourceChangeReason::Drifted
+        );
+        assert_eq!(
+            drifted_report.rebuild_order,
+            vec!["left.csv", "combined.pdf"]
+        );
     }
 }

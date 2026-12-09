@@ -17,7 +17,7 @@ python -m pip install texv
 texv --version
 ```
 
-To build from source, use Rust 1.85 or newer.
+To build from source, use Rust 1.88 or newer.
 
 ```sh
 cargo install --path crates/texv --locked
@@ -337,10 +337,16 @@ texv artifact remove --prune
 - If you re-record or re-run an artifact that already tracks sources without
   passing `--source`, texv refuses with a copy-pasteable command hint. Pass
   `--source` to update dependencies or `--force` to drop them.
-- `check` classifies each entry as `fresh`, `stale` (a source changed or is
-  missing), `drifted` (the artifact on disk no longer matches `texv.lock`),
-  `dirty` (recorded when the workspace or a source had uncommitted changes), or
-  `missing`. `--strict` exits with status `1` if any artifact is not `fresh`.
+- `check` builds the artifact provenance DAG across tracked artifacts and their
+  sources, rejecting dependency cycles and propagating upstream staleness,
+  drift, or dirty builds through chained artifacts. It classifies each entry as
+  `fresh`, `stale` (a source changed, is missing, or an upstream artifact is
+  `stale`/`drifted`), `drifted` (the artifact on disk no longer matches
+  `texv.lock`), `dirty` (recorded when the workspace or a source had uncommitted
+  changes, or derived from a `dirty` upstream artifact), or `missing`, and
+  reports a deterministic topological `rebuild-order` when chained artifacts
+  need regeneration. `--strict` exits with status `1` if any artifact is not
+  `fresh`.
 - `texv artifact` works both in configured projects (respecting `--project` and
   `--prefix`) and in standalone Git repositories without `texv.toml`.
 - When `<prefix>/texv.lock` exists, `texv status` / `texv status --json`

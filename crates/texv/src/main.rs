@@ -23,6 +23,7 @@ use artifact::{
     ArtifactEntry, ArtifactReport, Lockfile, RerecordAction, SourceEntry, check_artifacts,
     check_rerecord_guard, hash_file_sha256, load_lockfile, lockfile_repo_path, now_utc,
     resolve_artifact_path, resolve_remove_key, resolve_source_path, save_lockfile, upsert_entries,
+    validate_proposed_dependencies,
 };
 use cli::{ArtifactCommand, Cli, Command as Action};
 use config::ConfigFormat;
@@ -357,6 +358,10 @@ fn record_artifacts(
         .iter()
         .map(|(rel, _)| rel.clone())
         .collect();
+    let source_keys: Vec<String> = resolved_sources
+        .iter()
+        .map(|(rel, _)| rel.clone())
+        .collect();
     check_rerecord_guard(
         Some(&lockfile),
         &artifact_keys,
@@ -366,6 +371,7 @@ fn record_artifacts(
         prefix,
         &RerecordAction::Record { command, note },
     )?;
+    validate_proposed_dependencies(prefix, &lockfile, &artifact_keys, &source_keys)?;
     let entries = stamp_artifacts(
         git,
         prefix,
@@ -408,6 +414,10 @@ fn run_and_record_artifacts(
     let resolved_sources = resolve_unique_sources(&git.root, cwd, sources)?;
     let mut lockfile = load_lockfile(&git.root, prefix)?.unwrap_or_else(Lockfile::empty);
     let out_keys: Vec<String> = resolved_outs.iter().map(|(rel, _)| rel.clone()).collect();
+    let source_keys: Vec<String> = resolved_sources
+        .iter()
+        .map(|(rel, _)| rel.clone())
+        .collect();
     check_rerecord_guard(
         Some(&lockfile),
         &out_keys,
@@ -417,6 +427,7 @@ fn run_and_record_artifacts(
         prefix,
         &RerecordAction::Run { note, cmd },
     )?;
+    validate_proposed_dependencies(prefix, &lockfile, &out_keys, &source_keys)?;
 
     let (program, args) = cmd.split_first().context("command must not be empty")?;
     let status = Command::new(program)
@@ -764,21 +775,19 @@ impl Git {
         let target = provider.target_str();
         self.require_committed_directory(directory)?;
         let imports = self.subtree_imports(directory)?;
-        if push {
-            if let Some(remote) = provider.target().remote_name() {
-                let fetch_url = self.read(
-                    &["remote", "get-url", "--", remote],
-                    "could not resolve the remote fetch URL",
-                )?;
-                let push_urls = self.read(
-                    &["remote", "get-url", "--push", "--all", "--", remote],
-                    "could not resolve the remote push URL",
-                )?;
-                ensure!(
-                    fetch_url == push_urls,
-                    "sync requires the same fetch and push URL for the selected remote"
-                );
-            }
+        if push && let Some(remote) = provider.target().remote_name() {
+            let fetch_url = self.read(
+                &["remote", "get-url", "--", remote],
+                "could not resolve the remote fetch URL",
+            )?;
+            let push_urls = self.read(
+                &["remote", "get-url", "--push", "--all", "--", remote],
+                "could not resolve the remote push URL",
+            )?;
+            ensure!(
+                fetch_url == push_urls,
+                "sync requires the same fetch and push URL for the selected remote"
+            );
         }
         let advertised = self.read(
             &[
@@ -1061,13 +1070,12 @@ impl Git {
                 }
                 // A subtree merge can have an upstream parent whose root
                 // also contains a directory with the workspace prefix.
-                if let Some(first) = first.filter(|first| *first != parent) {
-                    if self.is_ancestor(parent, upstream)?
+                if let Some(first) = first.filter(|first| *first != parent)
+                    && (self.is_ancestor(parent, upstream)?
                         || self
-                            .is_publication_parent(&commit, first, parent, directory, upstream)?
-                    {
-                        continue;
-                    }
+                            .is_publication_parent(&commit, first, parent, directory, upstream)?)
+                {
+                    continue;
                 }
                 pending.push(parent.to_owned());
                 continued = true;
@@ -1180,10 +1188,10 @@ impl Git {
                 ],
                 "could not verify the subtree import tree",
             )?;
-            if let Some((imported, source)) = trees.split_once('\n') {
-                if imported == source {
-                    imports.insert(commit.to_owned(), second.to_owned());
-                }
+            if let Some((imported, source)) = trees.split_once('\n')
+                && imported == source
+            {
+                imports.insert(commit.to_owned(), second.to_owned());
             }
         }
         ensure!(
@@ -1306,12 +1314,11 @@ impl Git {
                 return Ok(Some(commit.to_owned()));
             }
             let parents: Vec<&str> = parents.split_whitespace().collect();
-            if let [first, second] = parents.as_slice() {
-                if self.is_ancestor(second, upstream)?
-                    && self.is_publication_parent(commit, first, second, directory, upstream)?
-                {
-                    return Ok(Some(commit.to_owned()));
-                }
+            if let [first, second] = parents.as_slice()
+                && self.is_ancestor(second, upstream)?
+                && self.is_publication_parent(commit, first, second, directory, upstream)?
+            {
+                return Ok(Some(commit.to_owned()));
             }
         }
         Ok(None)
@@ -1726,25 +1733,21 @@ impl Git {
         let Some(report) = check_artifacts(&self.root, directory)? else {
             return Ok(());
         };
-        let issues: Vec<_> = report
-            .entries
-            .iter()
-            .filter(|entry| entry.status != artifact::ArtifactStatus::Fresh)
-            .collect();
-        if issues.is_empty() {
+        let summary = report.summary();
+        if summary.issues.is_empty() {
             return Ok(());
         }
-        let shown = issues.len().min(20);
+        let shown = summary.issues.len().min(20);
         eprintln!(
             "texv: warning: {} has non-fresh artifacts ({})",
             report.lockfile,
             report.issue_summary()
         );
-        for entry in issues.iter().take(shown) {
-            eprintln!("  {}\t{directory}/{}", entry.status, entry.path);
+        for issue in summary.issues.iter().take(shown) {
+            eprintln!("  {}\t{directory}/{}", issue.status, issue.path);
         }
-        if issues.len() > shown {
-            eprintln!("  and {} more", issues.len() - shown);
+        if summary.issues.len() > shown {
+            eprintln!("  and {} more", summary.issues.len() - shown);
         }
         eprintln!("hint: run `texv artifact check` to inspect provenance details");
         Ok(())
