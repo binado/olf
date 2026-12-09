@@ -17,13 +17,13 @@ const OVERLEAF_GIT: &str = "https://git.overleaf.com/";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigFormat {
-    Olf,
+    Texv,
     Pyproject,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigSource {
-    OlfToml,
+    TexvToml,
     Pyproject,
 }
 
@@ -139,15 +139,15 @@ pub struct PreparedConfig {
 
 fn ensure_can_write(source: Option<ConfigSource>, format: ConfigFormat) -> Result<()> {
     match (format, source) {
-        (ConfigFormat::Olf, Some(ConfigSource::Pyproject)) => {
+        (ConfigFormat::Texv, Some(ConfigSource::Pyproject)) => {
             bail!(
-                "pyproject.toml already defines [tool.olf]; remove it or pass --write-config pyproject"
+                "pyproject.toml already defines [tool.texv]; remove it or pass --write-config pyproject"
             );
         }
-        (ConfigFormat::Pyproject, Some(ConfigSource::OlfToml)) => {
-            bail!("olf.toml already defines configuration; remove it or pass --write-config olf");
+        (ConfigFormat::Pyproject, Some(ConfigSource::TexvToml)) => {
+            bail!("texv.toml already defines configuration; remove it or pass --write-config texv");
         }
-        (ConfigFormat::Olf, _) | (ConfigFormat::Pyproject, _) => Ok(()),
+        (ConfigFormat::Texv, _) | (ConfigFormat::Pyproject, _) => Ok(()),
     }
 }
 
@@ -187,24 +187,24 @@ pub fn commit_prepared(prepared: &PreparedConfig) -> Result<()> {
 
 fn config_path(root: &Path, format: ConfigFormat) -> PathBuf {
     match format {
-        ConfigFormat::Olf => root.join("olf.toml"),
+        ConfigFormat::Texv => root.join("texv.toml"),
         ConfigFormat::Pyproject => root.join("pyproject.toml"),
     }
 }
 
 fn config_label(format: ConfigFormat) -> &'static str {
     match format {
-        ConfigFormat::Olf => "olf.toml",
+        ConfigFormat::Texv => "texv.toml",
         ConfigFormat::Pyproject => "pyproject.toml",
     }
 }
 
 fn config_table_path(format: ConfigFormat, project: Option<&str>) -> Vec<&str> {
     match (format, project) {
-        (ConfigFormat::Olf, None) => Vec::new(),
-        (ConfigFormat::Olf, Some(name)) => vec!["projects", name],
-        (ConfigFormat::Pyproject, None) => vec!["tool", "olf"],
-        (ConfigFormat::Pyproject, Some(name)) => vec!["tool", "olf", "projects", name],
+        (ConfigFormat::Texv, None) => Vec::new(),
+        (ConfigFormat::Texv, Some(name)) => vec!["projects", name],
+        (ConfigFormat::Pyproject, None) => vec!["tool", "texv"],
+        (ConfigFormat::Pyproject, Some(name)) => vec!["tool", "texv", "projects", name],
     }
 }
 
@@ -226,7 +226,7 @@ fn edit_at(table: &mut Table, path: &[&str], resolved: &Resolved) -> Result<()> 
     match child {
         Item::Table(child) => edit_at(child, rest, resolved),
         Item::Value(Value::InlineTable(_)) => {
-            bail!("`{key}` is an inline table; use a standard TOML table for olf configuration")
+            bail!("`{key}` is an inline table; use a standard TOML table for texv configuration")
         }
         _ => bail!("`{key}` is not a table"),
     }
@@ -287,19 +287,19 @@ fn set_string<T: TableLike + ?Sized>(table: &mut T, key: &str, text: &str) -> Re
 }
 
 fn load(root: &Path) -> Result<Option<Loaded>> {
-    let olf_text = read_optional(&root.join("olf.toml"), "olf.toml")?;
+    let texv_text = read_optional(&root.join("texv.toml"), "texv.toml")?;
     let py_text = read_optional(&root.join("pyproject.toml"), "pyproject.toml")?;
     let py_config = match &py_text {
-        Some(text) => pyproject_olf(text)?,
+        Some(text) => pyproject_texv(text)?,
         None => None,
     };
-    match (olf_text, py_config) {
+    match (texv_text, py_config) {
         (Some(_), Some(_)) => bail!(
-            "olf.toml and pyproject.toml [tool.olf] both define configuration; remove one of them"
+            "texv.toml and pyproject.toml [tool.texv] both define configuration; remove one of them"
         ),
         (Some(text), None) => Ok(Some(Loaded {
-            source: ConfigSource::OlfToml,
-            config: parse_olf(&text)?,
+            source: ConfigSource::TexvToml,
+            config: parse_texv(&text)?,
         })),
         (None, Some(config)) => Ok(Some(Loaded {
             source: ConfigSource::Pyproject,
@@ -317,22 +317,22 @@ fn read_optional(path: &Path, label: &str) -> Result<Option<String>> {
     }
 }
 
-fn parse_olf(text: &str) -> Result<FileConfig> {
-    toml_edit::de::from_str(text).context("invalid olf.toml")
+fn parse_texv(text: &str) -> Result<FileConfig> {
+    toml_edit::de::from_str(text).context("invalid texv.toml")
 }
 
-fn pyproject_olf(text: &str) -> Result<Option<FileConfig>> {
+fn pyproject_texv(text: &str) -> Result<Option<FileConfig>> {
     let document = text
         .parse::<DocumentMut>()
         .context("invalid pyproject.toml")?;
-    let Some(olf) = document.get("tool").and_then(|tool| tool.get("olf")) else {
+    let Some(texv) = document.get("tool").and_then(|tool| tool.get("texv")) else {
         return Ok(None);
     };
     let mut extracted = DocumentMut::new();
     *extracted.as_table_mut() =
-        table_from_item(olf).context("invalid [tool.olf] in pyproject.toml")?;
+        table_from_item(texv).context("invalid [tool.texv] in pyproject.toml")?;
     toml_edit::de::from_document(extracted)
-        .context("invalid [tool.olf] in pyproject.toml")
+        .context("invalid [tool.texv] in pyproject.toml")
         .map(Some)
 }
 
@@ -346,7 +346,7 @@ fn table_from_item(item: &Item) -> Result<Table> {
             }
             Ok(table)
         }
-        other => bail!("[tool.olf] must be a table, found {}", other.type_name()),
+        other => bail!("[tool.texv] must be a table, found {}", other.type_name()),
     }
 }
 
@@ -587,10 +587,10 @@ mod tests {
     }
 
     #[test]
-    fn olf_toml_and_pyproject_share_one_schema() {
+    fn texv_toml_and_pyproject_share_one_schema() {
         let root = TempDir::new().unwrap();
         fs::write(
-            root.path().join("olf.toml"),
+            root.path().join("texv.toml"),
             "\
 project_id = \"abc123\"
 prefix = \"docs/paper\"
@@ -602,9 +602,9 @@ branch = \"main\"
         assert_eq!(resolved.target, "https://git.overleaf.com/abc123");
         assert_eq!(resolved.prefix, "docs/paper");
         assert_eq!(resolved.branch.as_deref(), Some("main"));
-        assert_eq!(resolved.source, Some(ConfigSource::OlfToml));
+        assert_eq!(resolved.source, Some(ConfigSource::TexvToml));
 
-        fs::remove_file(root.path().join("olf.toml")).unwrap();
+        fs::remove_file(root.path().join("texv.toml")).unwrap();
         fs::write(
             root.path().join("pyproject.toml"),
             "\
@@ -616,7 +616,7 @@ dependencies = [\"numpy\"]
 [tool.ruff]
 line-length = 100
 
-[tool.olf]
+[tool.texv]
 project_id = \"def456\"
 prefix = \"./notes\"
 branch = \"master\"
@@ -631,27 +631,27 @@ branch = \"master\"
     }
 
     #[test]
-    fn pyproject_without_tool_olf_is_not_configuration() {
+    fn pyproject_without_tool_texv_is_not_configuration() {
         let root = TempDir::new().unwrap();
         fs::write(
             root.path().join("pyproject.toml"),
             "[project]\nname = \"paper\"\n",
         )
         .unwrap();
-        fs::write(root.path().join("olf.toml"), "remote = \"notes\"\n").unwrap();
+        fs::write(root.path().join("texv.toml"), "remote = \"notes\"\n").unwrap();
         let resolved = resolve(root.path(), flags()).unwrap();
         assert_eq!(resolved.target, "notes");
-        assert_eq!(resolved.source, Some(ConfigSource::OlfToml));
+        assert_eq!(resolved.source, Some(ConfigSource::TexvToml));
     }
 
     #[test]
     fn both_config_files_are_an_error() {
         let root = TempDir::new().unwrap();
-        fs::write(root.path().join("olf.toml"), "").unwrap();
-        fs::write(root.path().join("pyproject.toml"), "[tool.olf]\n").unwrap();
+        fs::write(root.path().join("texv.toml"), "").unwrap();
+        fs::write(root.path().join("pyproject.toml"), "[tool.texv]\n").unwrap();
         let error = resolve(root.path(), flags()).unwrap_err();
         assert_message(&error, "both define configuration");
-        assert_message(&error, "olf.toml");
+        assert_message(&error, "texv.toml");
         assert_message(&error, "pyproject.toml");
     }
 
@@ -659,7 +659,7 @@ branch = \"master\"
     fn cli_flags_override_the_selected_file() {
         let root = TempDir::new().unwrap();
         fs::write(
-            root.path().join("olf.toml"),
+            root.path().join("texv.toml"),
             "\
 project_id = \"fromfile\"
 prefix = \"paper\"
@@ -686,7 +686,7 @@ branch = \"main\"
         assert_eq!(resolved.prefix, "paper");
         assert_eq!(resolved.branch.as_deref(), Some("main"));
 
-        fs::write(root.path().join("olf.toml"), "remote = \"notes\"\n").unwrap();
+        fs::write(root.path().join("texv.toml"), "remote = \"notes\"\n").unwrap();
         let mut cli = flags();
         cli.project_id = Some("fromcli");
         let resolved = resolve(root.path(), cli).unwrap();
@@ -699,7 +699,7 @@ branch = \"main\"
     fn invalid_file_project_id_is_ignored_when_the_flag_overrides_it() {
         let root = TempDir::new().unwrap();
         fs::write(
-            root.path().join("olf.toml"),
+            root.path().join("texv.toml"),
             "project_id = \"wrong/project\"\nprefix = \"chapters\"\n",
         )
         .unwrap();
@@ -716,7 +716,7 @@ branch = \"main\"
         fs::write(
             root.path().join("pyproject.toml"),
             "\
-[tool.olf.projects.notes]
+[tool.texv.projects.notes]
 project_id = \"abc123\"
 prefix = \"notes\"
 ",
@@ -730,11 +730,11 @@ prefix = \"notes\"
         fs::write(
             root.path().join("pyproject.toml"),
             "\
-[tool.olf.projects.notes]
+[tool.texv.projects.notes]
 remote = \"notes\"
 prefix = \"notes\"
 
-[tool.olf.projects.paper]
+[tool.texv.projects.paper]
 remote = \"overleaf\"
 prefix = \"paper\"
 branch = \"main\"
@@ -764,7 +764,7 @@ branch = \"main\"
     fn rejects_mixed_forms_unknown_keys_and_both_targets() {
         let root = TempDir::new().unwrap();
         fs::write(
-            root.path().join("olf.toml"),
+            root.path().join("texv.toml"),
             "\
 prefix = \"paper\"
 
@@ -777,7 +777,7 @@ project_id = \"abc\"
         assert_message(&error, "use one form");
 
         fs::write(
-            root.path().join("olf.toml"),
+            root.path().join("texv.toml"),
             "project_id = \"abc\"\nremote = \"overleaf\"\n",
         )
         .unwrap();
@@ -785,7 +785,7 @@ project_id = \"abc\"
         assert_message(&error, "both project_id and remote");
 
         fs::write(
-            root.path().join("olf.toml"),
+            root.path().join("texv.toml"),
             "[projects.paper]\nproject_id = \"abc\"\nremote = \"overleaf\"\n",
         )
         .unwrap();
@@ -793,15 +793,15 @@ project_id = \"abc\"
         assert_message(&error, "project 'paper' sets both");
 
         fs::write(
-            root.path().join("olf.toml"),
+            root.path().join("texv.toml"),
             "project_id = \"abc\"\ntypo = 1\n",
         )
         .unwrap();
         let error = resolve(root.path(), flags()).unwrap_err();
-        assert_message(&error, "invalid olf.toml");
+        assert_message(&error, "invalid texv.toml");
         assert_message(&error, "typo");
 
-        fs::write(root.path().join("olf.toml"), "[projects]\n").unwrap();
+        fs::write(root.path().join("texv.toml"), "[projects]\n").unwrap();
         let error = resolve(root.path(), flags()).unwrap_err();
         assert_message(&error, "projects table is empty");
     }
@@ -861,7 +861,7 @@ version = \"0.1.0\"
 [tool.ruff]
 line-length = 100
 
-[tool.olf]
+[tool.texv]
 # keep
 project_id = 'configured' # overleaf
 prefix = \"paper\"
@@ -883,7 +883,7 @@ version = \"0.1.0\"
 [tool.ruff]
 line-length = 100
 
-[tool.olf]
+[tool.texv]
 # keep
 project_id = 'configured' # overleaf
 prefix = \"notes\"
@@ -908,14 +908,14 @@ prefix = \"notes\"
 project_id = \"abc123\" # thesis
 prefix = \"paper\"
 ";
-        fs::write(root.path().join("olf.toml"), original).unwrap();
+        fs::write(root.path().join("texv.toml"), original).unwrap();
         let mut cli = flags();
         cli.project = Some("paper");
         cli.branch = Some("main");
         let resolved = resolve(root.path(), cli).unwrap();
-        save(root.path(), ConfigFormat::Olf, &resolved);
+        save(root.path(), ConfigFormat::Texv, &resolved);
         assert_eq!(
-            fs::read_to_string(root.path().join("olf.toml")).unwrap(),
+            fs::read_to_string(root.path().join("texv.toml")).unwrap(),
             "\
 # projects
 [projects.notes]
@@ -933,17 +933,17 @@ branch = \"main\"
     #[test]
     fn write_config_refuses_to_create_a_second_file() {
         let root = TempDir::new().unwrap();
-        fs::write(root.path().join("olf.toml"), "prefix = \"paper\"\n").unwrap();
+        fs::write(root.path().join("texv.toml"), "prefix = \"paper\"\n").unwrap();
         let resolved = resolve(root.path(), flags()).unwrap();
         let error = prepare_write(root.path(), ConfigFormat::Pyproject, &resolved).unwrap_err();
-        assert_message(&error, "--write-config olf");
+        assert_message(&error, "--write-config texv");
         assert!(!root.path().join("pyproject.toml").exists());
     }
 
     #[test]
     fn prepare_write_rejects_an_inline_projects_table_without_editing_the_file() {
         let root = TempDir::new().unwrap();
-        let original = "[tool.olf]\nprojects = { paper = { remote = \"overleaf\" } }\n";
+        let original = "[tool.texv]\nprojects = { paper = { remote = \"overleaf\" } }\n";
         fs::write(root.path().join("pyproject.toml"), original).unwrap();
         let resolved = resolve(root.path(), flags()).unwrap();
         assert_eq!(resolved.project.as_deref(), Some("paper"));
@@ -956,16 +956,16 @@ branch = \"main\"
     }
 
     #[test]
-    fn write_config_can_create_olf_toml() {
+    fn write_config_can_create_texv_toml() {
         let root = TempDir::new().unwrap();
         let mut cli = flags();
         cli.project_id = Some("abc123");
         cli.prefix = Some("docs/my paper");
         cli.branch = Some("main");
         let resolved = resolve(root.path(), cli).unwrap();
-        save(root.path(), ConfigFormat::Olf, &resolved);
+        save(root.path(), ConfigFormat::Texv, &resolved);
         assert_eq!(
-            fs::read_to_string(root.path().join("olf.toml")).unwrap(),
+            fs::read_to_string(root.path().join("texv.toml")).unwrap(),
             "\
 project_id = \"abc123\"
 prefix = \"docs/my paper\"

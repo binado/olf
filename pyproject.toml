@@ -3,7 +3,7 @@ requires = ["maturin>=1.11.5,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "olf"
+name = "texv"
 dynamic = ["version"]
 description = "Synchronize an Overleaf project as a Git subtree"
 readme = "README.md"
@@ -12,8 +12,8 @@ license-files = ["LICENSE-MIT"]
 requires-python = ">=3.8"
 
 [project.urls]
-Repository = "https://github.com/binado/olf"
+Repository = "https://github.com/binado/texv"
 
 [tool.maturin]
 bindings = "bin"
-manifest-path = "crates/olf/Cargo.toml"
+manifest-path = "crates/texv/Cargo.toml"

@@ -100,7 +100,7 @@ pub(crate) fn normalize_explicit(message: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-/// Message body before the `olf-source` trailer.
+/// Message body before the `texv-source` trailer.
 ///
 /// One attributed commit keeps its subject. Several commits get a summary
 /// subject and a bullet list, both bounded so a long history cannot produce
@@ -174,14 +174,14 @@ pub(crate) fn remote_label(target: &str) -> String {
     one_line(target)
 }
 
-/// Append `olf-source`, replacing an existing trailer in the last paragraph.
+/// Append `texv-source`, replacing an existing trailer in the last paragraph.
 ///
 /// A single paragraph always stays the subject: a line such as `feat: ...`
 /// is not absorbed into the trailer block. The token is lowercase so
 /// `git interpret-trailers` recognizes it, and any earlier casing of the
 /// same token is replaced.
 pub(crate) fn append_source_trailer(message: &str, source: &str) -> String {
-    let trailer = format!("olf-source: {source}");
+    let trailer = format!("texv-source: {source}");
     let trimmed = message.trim_end_matches(['\n', '\r', ' ', '\t']);
     let Some((body, block)) = split_last_paragraph(trimmed) else {
         return format!("{trimmed}\n\n{trailer}\n");
@@ -226,7 +226,7 @@ fn is_source_trailer(line: &str) -> bool {
     let Some((token, rest)) = line.split_once(':') else {
         return false;
     };
-    token.eq_ignore_ascii_case("olf-source") && rest.starts_with([' ', '\t'])
+    token.eq_ignore_ascii_case("texv-source") && rest.starts_with([' ', '\t'])
 }
 
 fn is_trailer_line(line: &str) -> bool {
@@ -473,14 +473,14 @@ ada@example.com\u{1f}2020-01-02T03:04:05+00:00\0\n";
         let source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         assert_eq!(
             append_source_trailer("feat: add methods", source),
-            format!("feat: add methods\n\nolf-source: {source}\n")
+            format!("feat: add methods\n\ntexv-source: {source}\n")
         );
         assert_eq!(
             append_source_trailer(
-                "Publish notes\n\nReviewed-by: Ada <ada@example.com>\nOlf-Source: old\n",
+                "Publish notes\n\nReviewed-by: Ada <ada@example.com>\nTexv-Source: old\n",
                 source
             ),
-            format!("Publish notes\n\nReviewed-by: Ada <ada@example.com>\nolf-source: {source}\n")
+            format!("Publish notes\n\nReviewed-by: Ada <ada@example.com>\ntexv-source: {source}\n")
         );
     }
 }
