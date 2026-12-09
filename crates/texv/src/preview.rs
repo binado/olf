@@ -21,6 +21,7 @@ impl FileChange {
 #[derive(Debug, Serialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Preview {
+    pub(crate) provider: String,
     pub(crate) target: String,
     pub(crate) prefix: String,
     pub(crate) branch: String,
@@ -40,7 +41,7 @@ pub(crate) struct Preview {
     pub(crate) refusal: Option<String>,
 }
 
-/// Why `texv sync` would refuse before contacting Overleaf. Staged changes are
+/// Why `texv sync` would refuse before contacting the upstream. Staged changes are
 /// omitted: only `sync --push` refuses them, and dry-run reports that on the
 /// push line.
 pub(crate) fn sync_refusal(
@@ -106,6 +107,7 @@ impl Preview {
     }
 
     fn write_summary(&self, text: &mut String) {
+        push_line(text, &format!("provider: {}", self.provider));
         push_line(text, &format!("target: {}", self.target));
         push_line(text, &format!("prefix: {}", self.prefix));
         push_line(text, &format!("branch: {}", self.branch));
@@ -313,6 +315,7 @@ mod tests {
 
     fn sample() -> Preview {
         Preview {
+            provider: "git".into(),
             target: "overleaf".into(),
             prefix: "paper".into(),
             branch: "refs/heads/main".into(),
@@ -406,6 +409,7 @@ mod tests {
             preview.status_text(),
             format!(
                 "\
+provider: git
 target: overleaf
 prefix: paper
 branch: refs/heads/main
@@ -447,6 +451,7 @@ refusal: none",
     #[test]
     fn json_uses_subtree_paths_and_omits_empty_rename_sources() {
         let value: serde_json::Value = serde_json::from_str(&sample().to_json().unwrap()).unwrap();
+        assert_eq!(value["provider"].as_str(), Some("git"));
         assert_eq!(value["incoming_commits"].as_u64(), Some(1));
         assert_eq!(value["would_conflict"].as_bool(), Some(true));
         assert_eq!(value["would_publish"].as_bool(), Some(false));

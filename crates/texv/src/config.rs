@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    env, fs,
+    fs,
     io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
@@ -9,11 +9,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
-pub const TOKEN: &str = "OVERLEAF_GIT_TOKEN";
+use crate::provider::{
+    GitTarget, NormalizedOverleafConfig, Provider, ProviderKind, ProvidersConfig,
+    validate_overleaf_config,
+};
 
 const DEFAULT_PREFIX: &str = "paper";
-const DEFAULT_REMOTE: &str = "overleaf";
-const OVERLEAF_GIT: &str = "https://git.overleaf.com/";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigFormat {
@@ -28,41 +29,46 @@ pub enum ConfigSource {
 }
 
 #[derive(Clone, Copy)]
-pub struct Overrides<'a> {
-    pub project: Option<&'a str>,
-    pub project_id: Option<&'a str>,
-    pub remote: Option<&'a str>,
-    pub branch: Option<&'a str>,
-    pub prefix: Option<&'a str>,
+pub(crate) struct Overrides<'a> {
+    pub(crate) provider: Option<ProviderKind>,
+    pub(crate) project: Option<&'a str>,
+    pub(crate) project_id: Option<&'a str>,
+    pub(crate) remote: Option<&'a str>,
+    pub(crate) url: Option<&'a str>,
+    pub(crate) branch: Option<&'a str>,
+    pub(crate) prefix: Option<&'a str>,
 }
 
 #[derive(Debug)]
-pub struct Resolved {
-    pub target: String,
-    pub prefix: String,
-    pub branch: Option<String>,
-    pub project: Option<String>,
-    pub project_id: Option<String>,
-    pub remote: Option<String>,
-    pub source: Option<ConfigSource>,
+pub(crate) struct Resolved {
+    pub(crate) provider: Provider,
+    pub(crate) prefix: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) project: Option<String>,
+    pub(crate) source: Option<ConfigSource>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ProjectFile {
+    provider: Option<ProviderKind>,
     project_id: Option<String>,
+    remote: Option<String>,
+    url: Option<String>,
     prefix: Option<String>,
     branch: Option<String>,
-    remote: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
+    provider: Option<ProviderKind>,
     project_id: Option<String>,
+    remote: Option<String>,
+    url: Option<String>,
     prefix: Option<String>,
     branch: Option<String>,
-    remote: Option<String>,
+    providers: Option<ProvidersConfig>,
     projects: Option<BTreeMap<String, ProjectFile>>,
 }
 
@@ -78,61 +84,117 @@ struct Selection {
 
 impl FileConfig {
     fn has_top_level(&self) -> bool {
-        self.project_id.is_some()
+        self.provider.is_some()
+            || self.project_id.is_some()
+            || self.remote.is_some()
+            || self.url.is_some()
             || self.prefix.is_some()
             || self.branch.is_some()
-            || self.remote.is_some()
     }
 
     fn top_level(&self) -> ProjectFile {
         ProjectFile {
+            provider: self.provider,
             project_id: self.project_id.clone(),
+            remote: self.remote.clone(),
+            url: self.url.clone(),
             prefix: self.prefix.clone(),
             branch: self.branch.clone(),
-            remote: self.remote.clone(),
         }
     }
 }
 
-pub fn resolve(root: &Path, cli: Overrides<'_>) -> Result<Resolved> {
-    ensure!(
-        cli.project_id.is_none() || cli.remote.is_none(),
-        "pass either --project-id or --remote"
-    );
+pub(crate) fn resolve(root: &Path, cli: Overrides<'_>) -> Result<Resolved> {
+    validate_cli_overrides(&cli)?;
     let loaded = load(root)?;
     let source = loaded.as_ref().map(|loaded| loaded.source);
     let config = loaded.map(|loaded| loaded.config).unwrap_or_default();
+    let overleaf_cfg = validate_shape(&config)?;
     let selection = select(&config, cli.project)?;
     let fields = apply_overrides(selection.fields, &cli);
-    ensure!(
-        fields.project_id.is_none() || fields.remote.is_none(),
-        "configuration sets both project_id and remote; set only one"
-    );
-
-    let target = if let Some(remote) = &fields.remote {
-        validate_remote(remote)?;
-        remote.clone()
-    } else if let Some(id) = &fields.project_id {
-        project_url(id)?
-    } else {
-        DEFAULT_REMOTE.to_owned()
-    };
+    let provider = resolve_provider(&fields, &overleaf_cfg)?;
     let prefix = subtree_directory(fields.prefix.as_deref().unwrap_or(DEFAULT_PREFIX))?;
 
     Ok(Resolved {
-        target,
+        provider,
         prefix,
         branch: fields.branch,
         project: selection.name,
-        project_id: fields.project_id,
-        remote: fields.remote,
         source,
     })
 }
 
+fn validate_cli_overrides(cli: &Overrides<'_>) -> Result<()> {
+    let target_count = usize::from(cli.project_id.is_some())
+        + usize::from(cli.remote.is_some())
+        + usize::from(cli.url.is_some());
+    ensure!(
+        target_count <= 1,
+        "pass at most one of --project-id, --remote, or --url"
+    );
+    match cli.provider {
+        Some(ProviderKind::Overleaf) if cli.remote.is_some() || cli.url.is_some() => {
+            bail!("--provider overleaf cannot be used with --remote or --url");
+        }
+        Some(ProviderKind::Git) if cli.project_id.is_some() => {
+            bail!("--provider git cannot be used with --project-id");
+        }
+        _ => Ok(()),
+    }
+}
+
+fn resolve_provider(
+    fields: &ProjectFile,
+    overleaf_cfg: &NormalizedOverleafConfig,
+) -> Result<Provider> {
+    let kind = match fields.provider {
+        Some(kind) => kind,
+        None => {
+            if fields.project_id.is_some() {
+                ProviderKind::Overleaf
+            } else if fields.remote.is_some() || fields.url.is_some() {
+                ProviderKind::Git
+            } else {
+                bail!(
+                    "no upstream configured; set project_id, remote, or url in texv.toml or pass --project-id, --remote, or --url"
+                );
+            }
+        }
+    };
+
+    match kind {
+        ProviderKind::Overleaf => {
+            ensure!(
+                fields.remote.is_none() && fields.url.is_none(),
+                "overleaf provider requires project_id, not remote or url"
+            );
+            let Some(project_id) = &fields.project_id else {
+                bail!(
+                    "overleaf provider requires project_id; set project_id in config or pass --project-id"
+                );
+            };
+            Provider::overleaf(project_id, overleaf_cfg)
+        }
+        ProviderKind::Git => {
+            ensure!(
+                fields.project_id.is_none(),
+                "git provider requires remote or url, not project_id"
+            );
+            match (&fields.remote, &fields.url) {
+                (Some(remote), None) => Provider::git_remote(remote),
+                (None, Some(url)) => Provider::git_url(url),
+                (Some(_), Some(_)) => bail!("git provider cannot set both remote and url"),
+                (None, None) => bail!(
+                    "git provider requires remote or url; set remote or url in config or pass --remote or --url"
+                ),
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 #[must_use = "the configuration is not saved until commit_prepared"]
-pub struct PreparedConfig {
+pub(crate) struct PreparedConfig {
     path: PathBuf,
     label: &'static str,
     contents: String,
@@ -156,7 +218,7 @@ fn ensure_can_write(source: Option<ConfigSource>, format: ConfigFormat) -> Resul
 ///
 /// Call this before `git subtree add`. Edit failures are determined by the
 /// file alone, and applying them afterwards would leave an import in place.
-pub fn prepare_write(
+pub(crate) fn prepare_write(
     root: &Path,
     format: ConfigFormat,
     resolved: &Resolved,
@@ -181,7 +243,7 @@ pub fn prepare_write(
     })
 }
 
-pub fn commit_prepared(prepared: &PreparedConfig) -> Result<()> {
+pub(crate) fn commit_prepared(prepared: &PreparedConfig) -> Result<()> {
     fs::write(&prepared.path, &prepared.contents)
         .with_context(|| format!("could not write {}", prepared.label))
 }
@@ -242,20 +304,25 @@ fn edit_item(item: &mut Item, resolved: &Resolved) -> Result<()> {
 }
 
 fn assign_project<T: TableLike + ?Sized>(table: &mut T, resolved: &Resolved) -> Result<()> {
-    match (&resolved.project_id, &resolved.remote) {
-        (Some(project_id), None) => {
-            set_string(table, "project_id", project_id)?;
+    set_string(table, "provider", resolved.provider.kind().as_str())?;
+    match &resolved.provider {
+        Provider::Overleaf(overleaf) => {
+            set_string(table, "project_id", &overleaf.project_id)?;
             table.remove("remote");
+            table.remove("url");
         }
-        (None, Some(remote)) => {
-            set_string(table, "remote", remote)?;
-            table.remove("project_id");
-        }
-        (None, None) => {
-            table.remove("project_id");
-            table.remove("remote");
-        }
-        (Some(_), Some(_)) => bail!("configuration sets both project_id and remote; set only one"),
+        Provider::Git(git) => match &git.target {
+            GitTarget::Remote(remote) => {
+                set_string(table, "remote", remote)?;
+                table.remove("project_id");
+                table.remove("url");
+            }
+            GitTarget::Url(url) => {
+                set_string(table, "url", url)?;
+                table.remove("project_id");
+                table.remove("remote");
+            }
+        },
     }
     set_string(table, "prefix", &resolved.prefix)?;
     match &resolved.branch {
@@ -352,7 +419,6 @@ fn table_from_item(item: &Item) -> Result<Table> {
 }
 
 fn select(config: &FileConfig, name: Option<&str>) -> Result<Selection> {
-    validate_shape(config)?;
     match (&config.projects, name) {
         (None, Some(name)) => bail!("no project named '{name}' is configured"),
         (None, None) => Ok(Selection {
@@ -386,13 +452,19 @@ fn select(config: &FileConfig, name: Option<&str>) -> Result<Selection> {
     }
 }
 
-fn validate_shape(config: &FileConfig) -> Result<()> {
+fn validate_shape(config: &FileConfig) -> Result<NormalizedOverleafConfig> {
+    let overleaf_cfg = match config
+        .providers
+        .as_ref()
+        .and_then(|providers| providers.overleaf.as_ref())
+    {
+        Some(cfg) => validate_overleaf_config(cfg)?,
+        None => NormalizedOverleafConfig::default(),
+    };
+
     let Some(projects) = &config.projects else {
-        ensure!(
-            config.project_id.is_none() || config.remote.is_none(),
-            "configuration sets both project_id and remote; set only one"
-        );
-        return Ok(());
+        validate_entry(&config.top_level(), None)?;
+        return Ok(overleaf_cfg);
     };
     if config.has_top_level() {
         bail!("configuration sets project settings alongside [projects]; use one form");
@@ -404,12 +476,40 @@ fn validate_shape(config: &FileConfig) -> Result<()> {
             !name.contains(['\n', '\r', '\0']),
             "project name must be a single line"
         );
-        ensure!(
-            project.project_id.is_none() || project.remote.is_none(),
-            "project '{name}' sets both project_id and remote; set only one"
-        );
+        validate_entry(project, Some(name))?;
     }
-    Ok(())
+    Ok(overleaf_cfg)
+}
+
+fn validate_entry(fields: &ProjectFile, project_name: Option<&str>) -> Result<()> {
+    let target_count = usize::from(fields.project_id.is_some())
+        + usize::from(fields.remote.is_some())
+        + usize::from(fields.url.is_some());
+    if target_count > 1 {
+        match project_name {
+            Some(name) => bail!(
+                "project '{name}' sets multiple upstream targets; set only one of project_id, remote, or url"
+            ),
+            None => bail!(
+                "configuration sets multiple upstream targets; set only one of project_id, remote, or url"
+            ),
+        }
+    }
+    match fields.provider {
+        Some(ProviderKind::Overleaf) if fields.remote.is_some() || fields.url.is_some() => {
+            match project_name {
+                Some(name) => {
+                    bail!("project '{name}' sets provider = 'overleaf' with remote or url")
+                }
+                None => bail!("configuration sets provider = 'overleaf' with remote or url"),
+            }
+        }
+        Some(ProviderKind::Git) if fields.project_id.is_some() => match project_name {
+            Some(name) => bail!("project '{name}' sets provider = 'git' with project_id"),
+            None => bail!("configuration sets provider = 'git' with project_id"),
+        },
+        _ => Ok(()),
+    }
 }
 
 fn display_names<'a>(names: impl Iterator<Item = &'a str>) -> String {
@@ -427,73 +527,27 @@ fn apply_overrides(mut fields: ProjectFile, cli: &Overrides<'_>) -> ProjectFile 
         fields.branch = Some(branch.to_owned());
     }
     if let Some(project_id) = cli.project_id {
+        fields.provider = Some(ProviderKind::Overleaf);
         fields.project_id = Some(project_id.to_owned());
         fields.remote = None;
+        fields.url = None;
     }
     if let Some(remote) = cli.remote {
+        fields.provider = Some(ProviderKind::Git);
         fields.remote = Some(remote.to_owned());
         fields.project_id = None;
+        fields.url = None;
+    }
+    if let Some(url) = cli.url {
+        fields.provider = Some(ProviderKind::Git);
+        fields.url = Some(url.to_owned());
+        fields.project_id = None;
+        fields.remote = None;
+    }
+    if let Some(provider) = cli.provider {
+        fields.provider = Some(provider);
     }
     fields
-}
-
-fn validate_remote(remote: &str) -> Result<()> {
-    ensure!(
-        !remote.is_empty() && !remote.starts_with('-') && !remote.contains(':'),
-        "expected a Git remote name"
-    );
-    Ok(())
-}
-
-fn project_url(id: &str) -> Result<String> {
-    if let Some(suggestion) = suggested_project_id(id) {
-        bail!(
-            "project ID must be the Overleaf project id, not a URL; use \"{suggestion}\" from the end of the project URL"
-        );
-    }
-    if looks_like_url(id) {
-        bail!(
-            "project ID must be the Overleaf project id, not a URL; copy the id from the end of the project's Git or browser URL"
-        );
-    }
-    ensure!(!id.is_empty(), "project ID must not be empty");
-    ensure!(
-        id.bytes().all(|byte| byte.is_ascii_alphanumeric()),
-        "project ID must contain only ASCII letters and digits"
-    );
-    Ok(format!("{OVERLEAF_GIT}{id}"))
-}
-
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
-fn looks_like_url(id: &str) -> bool {
-    id.contains("://")
-        || id.contains('@')
-        || id.contains('/')
-        || id.contains('\\')
-        || id.contains(':')
-        || id.ends_with(".git")
-}
-
-fn suggested_project_id(id: &str) -> Option<String> {
-    if !looks_like_url(id) {
-        return None;
-    }
-    let original = id.trim();
-    let trimmed = original.trim_end_matches('/');
-    let without_suffix = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    let segment = without_suffix
-        .rsplit(['/', ':', '\\'])
-        .find(|segment| !segment.is_empty())
-        .unwrap_or(without_suffix);
-    let segment = segment.strip_suffix(".git").unwrap_or(segment);
-    if segment.is_empty()
-        || segment == original
-        || matches!(segment, "https" | "http" | "ssh" | "git")
-        || !segment.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    {
-        return None;
-    }
-    Some(segment.to_owned())
 }
 
 fn subtree_directory(directory: &str) -> Result<String> {
@@ -516,43 +570,13 @@ fn subtree_directory(directory: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-pub fn token(root: &Path) -> Result<Option<String>> {
-    let token = match env::var(TOKEN) {
-        Ok(value) => Some(value),
-        Err(env::VarError::NotUnicode(_)) => bail!("{TOKEN} must be UTF-8"),
-        Err(env::VarError::NotPresent) => {
-            let mut value = None;
-            match dotenvy::from_path_iter(root.join(".env")) {
-                Ok(entries) => {
-                    for entry in entries {
-                        let (key, entry_value) =
-                            entry.map_err(|_| anyhow::anyhow!("could not parse .env"))?;
-                        if key == TOKEN {
-                            value = Some(entry_value);
-                        }
-                    }
-                }
-                Err(dotenvy::Error::Io(error)) if error.kind() == ErrorKind::NotFound => {}
-                Err(_) => bail!("could not read .env"),
-            }
-            value
-        }
-    };
-    if let Some(value) = &token {
-        ensure!(
-            !value.contains(['\r', '\n', '\0']),
-            "{TOKEN} must be a single line"
-        );
-    }
-    Ok(token.filter(|value| !value.is_empty()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigFormat, ConfigSource, Overrides, commit_prepared, prepare_write, project_url,
-        resolve, subtree_directory,
+        ConfigFormat, ConfigSource, Overrides, commit_prepared, prepare_write, resolve,
+        subtree_directory,
     };
+    use crate::provider::{GitTarget, Provider, ProviderKind};
     use std::{fs, path::Path};
     use tempfile::TempDir;
 
@@ -562,9 +586,11 @@ mod tests {
 
     fn flags<'a>() -> Overrides<'a> {
         Overrides {
+            provider: None,
             project: None,
             project_id: None,
             remote: None,
+            url: None,
             branch: None,
             prefix: None,
         }
@@ -576,16 +602,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_directory_defaults_to_overleaf_and_paper() {
+    fn empty_directory_requires_upstream_configuration() {
         let root = TempDir::new().unwrap();
-        let resolved = resolve(root.path(), flags()).unwrap();
-        assert_eq!(resolved.target, "overleaf");
-        assert_eq!(resolved.prefix, "paper");
-        assert_eq!(resolved.project_id, None);
-        assert_eq!(resolved.remote, None);
-        assert_eq!(resolved.branch, None);
-        assert_eq!(resolved.project, None);
-        assert_eq!(resolved.source, None);
+        let error = resolve(root.path(), flags()).unwrap_err();
+        assert_message(&error, "no upstream configured");
     }
 
     #[test]
@@ -601,7 +621,11 @@ branch = \"main\"
         )
         .unwrap();
         let resolved = resolve(root.path(), flags()).unwrap();
-        assert_eq!(resolved.target, "https://git.overleaf.com/abc123");
+        assert_eq!(resolved.provider.kind(), ProviderKind::Overleaf);
+        assert_eq!(
+            resolved.provider.target_str(),
+            "https://git.overleaf.com/abc123"
+        );
         assert_eq!(resolved.prefix, "docs/paper");
         assert_eq!(resolved.branch.as_deref(), Some("main"));
         assert_eq!(resolved.source, Some(ConfigSource::TexvToml));
@@ -626,7 +650,11 @@ branch = \"master\"
         )
         .unwrap();
         let resolved = resolve(root.path(), flags()).unwrap();
-        assert_eq!(resolved.target, "https://git.overleaf.com/def456");
+        assert_eq!(resolved.provider.kind(), ProviderKind::Overleaf);
+        assert_eq!(
+            resolved.provider.target_str(),
+            "https://git.overleaf.com/def456"
+        );
         assert_eq!(resolved.prefix, "notes");
         assert_eq!(resolved.branch.as_deref(), Some("master"));
         assert_eq!(resolved.source, Some(ConfigSource::Pyproject));
@@ -642,7 +670,8 @@ branch = \"master\"
         .unwrap();
         fs::write(root.path().join("texv.toml"), "remote = \"notes\"\n").unwrap();
         let resolved = resolve(root.path(), flags()).unwrap();
-        assert_eq!(resolved.target, "notes");
+        assert_eq!(resolved.provider.kind(), ProviderKind::Git);
+        assert_eq!(resolved.provider.target_str(), "notes");
         assert_eq!(resolved.source, Some(ConfigSource::TexvToml));
     }
 
@@ -658,11 +687,12 @@ branch = \"master\"
     }
 
     #[test]
-    fn cli_flags_override_the_selected_file() {
+    fn cli_flags_override_and_switch_providers() {
         let root = TempDir::new().unwrap();
         fs::write(
             root.path().join("texv.toml"),
             "\
+provider = \"overleaf\"
 project_id = \"fromfile\"
 prefix = \"paper\"
 branch = \"main\"
@@ -674,27 +704,73 @@ branch = \"main\"
         cli.prefix = Some("docs/chapter");
         cli.branch = Some("draft");
         let resolved = resolve(root.path(), cli).unwrap();
-        assert_eq!(resolved.target, "https://git.overleaf.com/override");
-        assert_eq!(resolved.project_id.as_deref(), Some("override"));
-        assert_eq!(resolved.remote, None);
+        assert_eq!(resolved.provider.kind(), ProviderKind::Overleaf);
+        assert_eq!(
+            resolved.provider.target_str(),
+            "https://git.overleaf.com/override"
+        );
         assert_eq!(resolved.prefix, "docs/chapter");
         assert_eq!(resolved.branch.as_deref(), Some("draft"));
 
         let mut cli = flags();
-        cli.remote = Some("overleaf");
+        cli.remote = Some("origin");
         let resolved = resolve(root.path(), cli).unwrap();
-        assert_eq!(resolved.target, "overleaf");
-        assert_eq!(resolved.project_id, None);
+        assert_eq!(resolved.provider.kind(), ProviderKind::Git);
+        assert_eq!(
+            resolved.provider.target(),
+            &GitTarget::Remote("origin".to_owned())
+        );
         assert_eq!(resolved.prefix, "paper");
         assert_eq!(resolved.branch.as_deref(), Some("main"));
 
-        fs::write(root.path().join("texv.toml"), "remote = \"notes\"\n").unwrap();
+        let mut cli = flags();
+        cli.url = Some("../paper.git");
+        let resolved = resolve(root.path(), cli).unwrap();
+        assert_eq!(resolved.provider.kind(), ProviderKind::Git);
+        assert_eq!(
+            resolved.provider.target(),
+            &GitTarget::Url("../paper.git".to_owned())
+        );
+
+        fs::write(
+            root.path().join("texv.toml"),
+            "provider = \"git\"\nremote = \"notes\"\n",
+        )
+        .unwrap();
         let mut cli = flags();
         cli.project_id = Some("fromcli");
         let resolved = resolve(root.path(), cli).unwrap();
-        assert_eq!(resolved.target, "https://git.overleaf.com/fromcli");
-        assert_eq!(resolved.remote, None);
+        assert_eq!(resolved.provider.kind(), ProviderKind::Overleaf);
+        assert_eq!(
+            resolved.provider.target_str(),
+            "https://git.overleaf.com/fromcli"
+        );
         assert_eq!(resolved.prefix, "paper");
+    }
+
+    #[test]
+    fn rejects_contradictory_provider_and_target_flags() {
+        let root = TempDir::new().unwrap();
+        let mut cli = flags();
+        cli.provider = Some(ProviderKind::Git);
+        cli.project_id = Some("abc123");
+        let error = resolve(root.path(), cli).unwrap_err();
+        assert_message(&error, "--provider git cannot be used with --project-id");
+
+        let mut cli = flags();
+        cli.provider = Some(ProviderKind::Overleaf);
+        cli.url = Some("../paper.git");
+        let error = resolve(root.path(), cli).unwrap_err();
+        assert_message(
+            &error,
+            "--provider overleaf cannot be used with --remote or --url",
+        );
+
+        fs::write(root.path().join("texv.toml"), "project_id = \"abc123\"\n").unwrap();
+        let mut cli = flags();
+        cli.provider = Some(ProviderKind::Git);
+        let error = resolve(root.path(), cli).unwrap_err();
+        assert_message(&error, "git provider requires remote or url");
     }
 
     #[test]
@@ -708,8 +784,57 @@ branch = \"main\"
         let mut cli = flags();
         cli.project_id = Some("override");
         let resolved = resolve(root.path(), cli).unwrap();
-        assert_eq!(resolved.target, "https://git.overleaf.com/override");
+        assert_eq!(
+            resolved.provider.target_str(),
+            "https://git.overleaf.com/override"
+        );
         assert_eq!(resolved.prefix, "chapters");
+    }
+
+    #[test]
+    fn shared_providers_overleaf_config_applies_to_top_level_and_projects() {
+        let root = TempDir::new().unwrap();
+        fs::write(
+            root.path().join("texv.toml"),
+            "\
+[providers.overleaf]
+base_url = \"https://overleaf.myuni.edu/git/\"
+token_env = \"UNI_TOKEN\"
+
+[projects.thesis]
+provider = \"overleaf\"
+project_id = \"abc123\"
+prefix = \"thesis\"
+
+[projects.notes]
+provider = \"git\"
+url = \"../notes.git\"
+prefix = \"notes\"
+",
+        )
+        .unwrap();
+
+        let mut cli = flags();
+        cli.project = Some("thesis");
+        let thesis = resolve(root.path(), cli).unwrap();
+        match &thesis.provider {
+            Provider::Overleaf(overleaf) => {
+                assert_eq!(overleaf.base_url, "https://overleaf.myuni.edu/git");
+                assert!(overleaf.use_http_path);
+                assert_eq!(overleaf.token_env, "UNI_TOKEN");
+                assert_eq!(
+                    overleaf.target.as_str(),
+                    "https://overleaf.myuni.edu/git/abc123"
+                );
+            }
+            Provider::Git(_) => panic!("expected overleaf provider"),
+        }
+
+        let mut cli = flags();
+        cli.project = Some("notes");
+        let notes = resolve(root.path(), cli).unwrap();
+        assert_eq!(notes.provider.kind(), ProviderKind::Git);
+        assert_eq!(notes.provider.target_str(), "../notes.git");
     }
 
     #[test]
@@ -727,7 +852,10 @@ prefix = \"notes\"
         let resolved = resolve(root.path(), flags()).unwrap();
         assert_eq!(resolved.project.as_deref(), Some("notes"));
         assert_eq!(resolved.prefix, "notes");
-        assert_eq!(resolved.target, "https://git.overleaf.com/abc123");
+        assert_eq!(
+            resolved.provider.target_str(),
+            "https://git.overleaf.com/abc123"
+        );
 
         fs::write(
             root.path().join("pyproject.toml"),
@@ -752,7 +880,7 @@ branch = \"main\"
         cli.project = Some("paper");
         let resolved = resolve(root.path(), cli).unwrap();
         assert_eq!(resolved.project.as_deref(), Some("paper"));
-        assert_eq!(resolved.target, "overleaf");
+        assert_eq!(resolved.provider.target_str(), "overleaf");
         assert_eq!(resolved.branch.as_deref(), Some("main"));
 
         let mut cli = flags();
@@ -763,7 +891,7 @@ branch = \"main\"
     }
 
     #[test]
-    fn rejects_mixed_forms_unknown_keys_and_both_targets() {
+    fn rejects_mixed_forms_unknown_keys_and_conflicting_targets() {
         let root = TempDir::new().unwrap();
         fs::write(
             root.path().join("texv.toml"),
@@ -784,15 +912,23 @@ project_id = \"abc\"
         )
         .unwrap();
         let error = resolve(root.path(), flags()).unwrap_err();
-        assert_message(&error, "both project_id and remote");
+        assert_message(&error, "multiple upstream targets");
 
         fs::write(
             root.path().join("texv.toml"),
-            "[projects.paper]\nproject_id = \"abc\"\nremote = \"overleaf\"\n",
+            "[projects.paper]\nremote = \"overleaf\"\nurl = \"../paper.git\"\n",
         )
         .unwrap();
         let error = resolve(root.path(), flags()).unwrap_err();
-        assert_message(&error, "project 'paper' sets both");
+        assert_message(&error, "project 'paper' sets multiple upstream targets");
+
+        fs::write(
+            root.path().join("texv.toml"),
+            "provider = \"git\"\nproject_id = \"abc\"\n",
+        )
+        .unwrap();
+        let error = resolve(root.path(), flags()).unwrap_err();
+        assert_message(&error, "provider = 'git' with project_id");
 
         fs::write(
             root.path().join("texv.toml"),
@@ -809,41 +945,6 @@ project_id = \"abc\"
     }
 
     #[test]
-    fn project_urls_are_rejected_with_the_id_to_use() {
-        let cases = [
-            ("https://git.overleaf.com/abc123", "abc123"),
-            ("https://git.overleaf.com/abc123.git", "abc123"),
-            ("http://git.overleaf.com/abc123", "abc123"),
-            ("git@git.overleaf.com:abc123.git", "abc123"),
-            ("ssh://git@git.overleaf.com/abc123", "abc123"),
-            ("https://www.overleaf.com/project/abc123", "abc123"),
-            ("https://www.overleaf.com/project/abc123/", "abc123"),
-            ("https://git.overleaf.com/abc123.git/", "abc123"),
-            ("abc123.git", "abc123"),
-            ("abc123/", "abc123"),
-        ];
-        for (input, id) in cases {
-            let error = project_url(input).unwrap_err();
-            let message = error.to_string();
-            assert!(
-                message.contains(&format!("use \"{id}\"")),
-                "{input}: {message}"
-            );
-            assert!(message.contains("not a URL"), "{input}: {message}");
-        }
-
-        let error = project_url("https://git.overleaf.com/").unwrap_err();
-        assert_message(&error, "copy the id");
-        let error = project_url("not a url").unwrap_err();
-        assert_message(&error, "ASCII letters and digits");
-        assert!(!error.to_string().contains("not a URL"));
-        assert_eq!(
-            project_url("abc123").unwrap(),
-            "https://git.overleaf.com/abc123"
-        );
-    }
-
-    #[test]
     fn subtree_paths_stay_relative_to_the_worktree() {
         assert_eq!(subtree_directory("./docs/paper").unwrap(), "docs/paper");
         assert!(subtree_directory("/tmp/paper").is_err());
@@ -852,7 +953,7 @@ project_id = \"abc\"
     }
 
     #[test]
-    fn write_config_preserves_unrelated_toml_and_comments() {
+    fn write_config_preserves_unrelated_toml_providers_and_comments() {
         let root = TempDir::new().unwrap();
         let original = "\
 [project]
@@ -867,6 +968,9 @@ line-length = 100
 # keep
 project_id = 'configured' # overleaf
 prefix = \"paper\"
+
+[tool.texv.providers.overleaf]
+base_url = \"https://overleaf.myuni.edu\"
 ";
         fs::write(root.path().join("pyproject.toml"), original).unwrap();
         let mut cli = flags();
@@ -889,12 +993,19 @@ line-length = 100
 # keep
 project_id = 'configured' # overleaf
 prefix = \"notes\"
+provider = \"overleaf\"
+
+[tool.texv.providers.overleaf]
+base_url = \"https://overleaf.myuni.edu\"
 "
         );
 
         let again = resolve(root.path(), flags()).unwrap();
         assert_eq!(again.prefix, "notes");
-        assert_eq!(again.project_id.as_deref(), Some("configured"));
+        assert_eq!(
+            again.provider.target_str(),
+            "https://overleaf.myuni.edu/configured"
+        );
     }
 
     #[test]
@@ -927,6 +1038,7 @@ prefix = \"notes\"
 [projects.paper]
 project_id = \"abc123\" # thesis
 prefix = \"paper\"
+provider = \"overleaf\"
 branch = \"main\"
 "
         );
@@ -935,7 +1047,11 @@ branch = \"main\"
     #[test]
     fn write_config_refuses_to_create_a_second_file() {
         let root = TempDir::new().unwrap();
-        fs::write(root.path().join("texv.toml"), "prefix = \"paper\"\n").unwrap();
+        fs::write(
+            root.path().join("texv.toml"),
+            "remote = \"origin\"\nprefix = \"paper\"\n",
+        )
+        .unwrap();
         let resolved = resolve(root.path(), flags()).unwrap();
         let error = prepare_write(root.path(), ConfigFormat::Pyproject, &resolved).unwrap_err();
         assert_message(&error, "--write-config texv");
@@ -958,7 +1074,7 @@ branch = \"main\"
     }
 
     #[test]
-    fn write_config_can_create_texv_toml() {
+    fn write_config_can_create_texv_toml_for_overleaf_and_git() {
         let root = TempDir::new().unwrap();
         let mut cli = flags();
         cli.project_id = Some("abc123");
@@ -969,9 +1085,24 @@ branch = \"main\"
         assert_eq!(
             fs::read_to_string(root.path().join("texv.toml")).unwrap(),
             "\
+provider = \"overleaf\"
 project_id = \"abc123\"
 prefix = \"docs/my paper\"
 branch = \"main\"
+"
+        );
+
+        fs::remove_file(root.path().join("texv.toml")).unwrap();
+        let mut cli = flags();
+        cli.url = Some("../paper.git");
+        let resolved = resolve(root.path(), cli).unwrap();
+        save(root.path(), ConfigFormat::Texv, &resolved);
+        assert_eq!(
+            fs::read_to_string(root.path().join("texv.toml")).unwrap(),
+            "\
+provider = \"git\"
+url = \"../paper.git\"
+prefix = \"paper\"
 "
         );
     }

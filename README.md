@@ -1,8 +1,8 @@
 # texv
 
-Synchronize an Overleaf project as a subtree of a Git repository. `texv sync` pulls
-Overleaf changes. `texv sync --push` pulls first, then pushes committed changes under
-the subtree directory. The rest of the workspace stays out of the Overleaf repository.
+Synchronize a LaTeX project as a subtree of a Git repository. `texv sync` pulls
+upstream changes. `texv sync --push` pulls first, then pushes committed changes under
+the subtree directory. The rest of the workspace stays out of the upstream repository.
 `texv status` and `texv sync --dry-run` report that work before anything is merged
 or pushed.
 
@@ -27,53 +27,89 @@ cargo install --path crates/texv --locked
 
 Configuration lives at the root of the Git worktree, in `texv.toml` or in a
 `[tool.texv]` table in `pyproject.toml`. Both files use the same keys. Precedence
-is command-line flags, then `texv.toml`, then `[tool.texv]`. `--project-id`,
-`--remote`, `--branch`, `--prefix`, and the positional prefix each replace the
-configured value. `--remote` bypasses a configured project ID, and
-`--project-id` bypasses a configured remote.
+is command-line flags, then `texv.toml`, then `[tool.texv]`. `--provider`,
+`--project-id`, `--remote`, `--url`, `--branch`, `--prefix`, and the positional
+prefix each replace the configured value. Passing `--project-id`, `--remote`, or
+`--url` without `--provider` switches the effective provider to match that flag.
 
 If `texv.toml` exists and `pyproject.toml` also contains `[tool.texv]`, texv exits
 with an error and names both files. An `texv.toml` file counts even when it is
 empty. Delete one of the two configurations; values are not merged across files.
 
-`project_id` is the last component of the project’s Git URL, not the URL itself.
-`https://git.overleaf.com/1234567890abcdef12345678` is rejected, and the error
-tells you to use `1234567890abcdef12345678`.
+### Providers
+
+texv supports two Git-backed providers:
+
+- **`overleaf`**: targets an Overleaf Git repository via `project_id`.
+  `project_id` is the last component of the project’s Git URL, not the URL itself.
+  `https://git.overleaf.com/1234567890abcdef12345678` is rejected, and the error
+  tells you to use `1234567890abcdef12345678`.
+- **`git`**: targets any Git upstream via either `remote` (an existing Git remote
+  name) or `url` (a Git URL or local repository path), mutually exclusive.
+
+`provider` can be set explicitly (`provider = "overleaf"` or `provider = "git"`),
+or inferred from `project_id` (`overleaf`) or `remote`/`url` (`git`).
 
 ```toml
+provider = "overleaf"
 project_id = "1234567890abcdef12345678"
 prefix = "paper" # subtree path; defaults to paper
 # branch = "main" # optional; defaults to the remote HEAD
 ```
 
-`remote` names an existing Git remote and is mutually exclusive with
-`project_id`. When neither is set, texv uses a remote named `overleaf`. If that
-remote does not exist, the error includes its name. The same table can be written
-under `[tool.texv]` in `pyproject.toml`.
-
-Several Overleaf projects can share one repository. Each named table has its own
-`project_id` or `remote`, `prefix`, and optional `branch`. With exactly one
-entry, texv selects it. With more than one, pass `--project NAME`.
+Or using the `git` provider with a remote or local path:
 
 ```toml
+provider = "git"
+url = "../paper.git" # or remote = "origin"
+prefix = "paper"
+```
+
+Shared provider settings live under `[providers.<name>]` (or
+`[tool.texv.providers.<name>]` in `pyproject.toml`). For `overleaf`, you can
+configure a self-hosted instance and token environment variable:
+
+```toml
+[providers.overleaf]
+base_url = "https://overleaf.myuni.edu/git" # optional; defaults to https://git.overleaf.com
+token_env = "UNI_OVERLEAF_TOKEN"            # optional; defaults to OVERLEAF_GIT_TOKEN
+```
+
+Export the configured token variable (`OVERLEAF_GIT_TOKEN` by default) or set it
+in a repository-root `.env` file. An exported value takes precedence. For the
+`overleaf` provider, Git supplies the token to `base_url` through a process-local
+credential helper. With neither source set, or when using the `git` provider, Git
+uses its normal credential configuration.
+
+### Multiple projects
+
+Several projects can share one repository, mixing providers as needed. Each named
+table has its own `provider`, target (`project_id`, `remote`, or `url`), `prefix`,
+and optional `branch`. With exactly one entry, texv selects it. With more than one,
+pass `--project NAME`.
+
+```toml
+[providers.overleaf]
+base_url = "https://overleaf.myuni.edu/git"
+
 [projects.thesis]
+provider = "overleaf"
 project_id = "1234567890abcdef12345678"
 prefix = "thesis"
 
 [projects.notes]
-project_id = "abcdef1234567890abcdef12"
+provider = "git"
+url = "git@github.com:me/notes.git"
 prefix = "notes"
 branch = "main"
 ```
 
-In `pyproject.toml` those tables are `[tool.texv.projects.thesis]` and
-`[tool.texv.projects.notes]`. Top-level keys together with `[projects]` are an
-error; use one form.
+In `pyproject.toml` those tables are `[tool.texv.providers.overleaf]`,
+`[tool.texv.projects.thesis]`, and `[tool.texv.projects.notes]`. Top-level
+project keys together with `[projects]` are an error; use one form.
+`[providers.*]` can be combined with either form.
 
-Export `OVERLEAF_GIT_TOKEN` or set it in a repository-root `.env` file. An
-exported value takes precedence. Git supplies the token to
-`https://git.overleaf.com` through a process-local credential helper. With neither
-source set, Git uses its normal credential configuration.
+### Excludes and usage
 
 `init` and `sync` maintain a managed block in `.git/info/exclude` so Git ignores
 `.env` and LaTeX build artifacts: `*.aux`, `*.log`, `*.out`, `*.toc`, `*.lof`,
@@ -86,7 +122,7 @@ remove it with `git rm --cached -- <path>` and commit.
 From a Git worktree with an initial commit:
 
 ```sh
-texv init paper
+texv init paper --project-id 1234567890abcdef12345678 --write-config texv
 texv status
 texv sync --dry-run
 texv sync
@@ -102,13 +138,13 @@ same way: `--prefix PATH` or a positional `PATH`. `texv init docs/paper`,
 the command from a subdirectory. The default path is the configured `prefix`,
 or `paper`. `--project` selects a named project for every command.
 
-`texv init --write-config texv` records the prefix used for that import in
-`texv.toml`, and the project id or remote and the branch when those were set.
+`texv init --write-config texv` records `provider`, the target (`project_id`,
+`remote`, or `url`), `prefix`, and `branch` (when set) in `texv.toml`.
 `--write-config pyproject` records the same settings under `[tool.texv]` and
-leaves the rest of `pyproject.toml` unchanged, including comments. Writing one
-file while the other already defines configuration is an error. With
-`--project NAME`, or when the only configured project is selected
-automatically, the settings are written to that named table.
+leaves the rest of `pyproject.toml` unchanged, including comments and any
+`[providers.*]` settings. Writing one file while the other already defines
+configuration is an error. With `--project NAME`, or when the only configured
+project is selected automatically, the settings are written to that named table.
 
 texv follows the remote's advertised default branch, whether it is `main`,
 `master`, or another branch. If the remote does not advertise a default and has
@@ -116,31 +152,30 @@ a single branch, texv uses that branch. Use `--branch NAME` to select a specific
 branch or resolve an ambiguous default. A configured `branch` is used when the
 flag is omitted.
 
-Pass `--project-id ID` to override the configured project for one invocation.
-Pass `--remote NAME` to select another existing remote or to bypass a configured
-project ID.
+Pass `--provider <overleaf|git>` with `--project-id ID`, `--remote NAME`, or
+`--url URL` to override the configured upstream for one invocation.
 
 ## Preview
 
-`texv status` and `texv sync --dry-run` use the same project, remote, branch, and
-prefix resolution as `sync`, including `--project` and a positional path.
-`texv status` compares the subtree with Overleaf. It resolves the remote tip
-with `git ls-remote`, then fetches that commit without updating refs or
-`FETCH_HEAD`. The last sync is the newest Overleaf commit already recorded in
+`texv status` and `texv sync --dry-run` use the same project, provider, target,
+branch, and prefix resolution as `sync`, including `--project` and a positional
+path. `texv status` compares the subtree with the upstream. It resolves the remote
+tip with `git ls-remote`, then fetches that commit without updating refs or
+`FETCH_HEAD`. The last sync is the newest upstream commit already recorded in
 workspace history: the upstream parent of the latest subtree merge, or the
 commit recorded by the latest successful push.
 
 The report lists incoming commits and files, outgoing files under the prefix
 since that sync, and whether the merge would conflict. Paths are relative to
 the subtree. `would-publish` is yes when a clean `texv sync --push` would
-create a new Overleaf commit from the committed subtree. Uncommitted changes
+create a new upstream commit from the committed subtree. Uncommitted changes
 to tracked files set `worktree: dirty`; sync refuses to merge until they are
 committed or stashed. Untracked files are ignored. `incoming-commits` counts
-Overleaf commits after the last sync, including commits that do not change
+upstream commits after the last sync, including commits that do not change
 files.
 
 The same report names safety conditions that `texv sync` refuses before it
-contacts Overleaf. `detached-head` is yes when HEAD is not a branch.
+contacts the upstream. `detached-head` is yes when HEAD is not a branch.
 `unfinished` is `merge` or `rebase` while that operation is in progress, and
 `none` otherwise. `conflict-markers` lists subtree paths that contain conflict
 markers, from the repository root. `refusal` is `detached HEAD`,
@@ -156,7 +191,8 @@ refuses them, and `texv sync --push --dry-run` says
 
 ```json
 {
-  "target": "overleaf",
+  "provider": "overleaf",
+  "target": "https://git.overleaf.com/1234567890abcdef12345678",
   "prefix": "paper",
   "branch": "refs/heads/main",
   "upstream": "<commit>",
@@ -187,8 +223,9 @@ contained in HEAD, the trailer names that commit. If the pull would create a
 merge, the trailer is `<workspace commit after the pull>` because that commit
 does not exist yet. Bytes in a diff that are not UTF-8 are shown with the
 Unicode replacement character. Both leave refs, `FETCH_HEAD`, the worktree, and
-the remote unchanged. Status and dry-run accept the same `--prefix`, `--branch`,
-`--remote`, `--project-id`, and `--message` options as sync.
+the upstream unchanged. Status and dry-run accept the same `--prefix`, `--branch`,
+`--provider`, `--project-id`, `--remote`, `--url`, and `--message` options as
+sync.
 
 ```sh
 texv status
@@ -215,10 +252,10 @@ and commit, then rerun `texv sync --push`. Do not commit conflict markers. Until
 that merge is committed or aborted with `git merge --abort`, further syncs
 refuse.
 
-`sync` checks the worktree before it contacts Overleaf, and refuses when:
+`sync` checks the worktree before it contacts the upstream, and refuses when:
 
 - HEAD is detached. Check out a branch with `git switch <branch>`. A push from
-  a detached HEAD would publish to Overleaf and leave the recording commit off
+  a detached HEAD would publish to the upstream and leave the recording commit off
   every branch.
 - A merge or rebase is in progress. Finish it, or abort it with
   `git merge --abort` or `git rebase --abort`.
@@ -233,15 +270,15 @@ on the current branch with an ours merge (workspace files stay as they were
 after the pull), then attempts a fast-forward push. The recording commit is
 written directly, so a commit-msg hook or commit signing failure cannot leave
 `MERGE_HEAD` behind. Staged changes are refused before that commit is created;
-commit them or unstage them with `git restore --staged :/`. If the remote
+commit them or unstage them with `git restore --staged :/`. If the upstream
 rejects the push, the recording commit stays on the branch and a later
 `texv sync --push` retries the push.
 
 ## Commit messages
 
-Pass `-m` or `--message` with `--push` to set the Overleaf commit message. Without
+Pass `-m` or `--message` with `--push` to set the upstream commit message. Without
 it, texv writes the message from local commits that changed the subtree since the
-last sync that actually reached the remote (or since the import, if nothing has
+last sync that actually reached the upstream (or since the import, if nothing has
 been published):
 
 - One such commit: its subject.
@@ -253,19 +290,19 @@ been published):
   <prefix> from workspace`.
 
 Commits on merged topic branches are included. Merge commits themselves are not,
-and neither are commits that already belong to the remote history. An explicit
+and neither are commits that already belong to the upstream history. An explicit
 message is kept as written. In every case texv adds an `texv-source: <sha>` trailer
 naming the workspace commit that was published. That commit is not in the
-Overleaf repository; it is the parent recorded in the workspace.
+upstream repository; it is the parent recorded in the workspace.
 
-The Overleaf commit's committer is Git's committer identity and the current time.
+The upstream commit's committer is Git's committer identity and the current time.
 When the commits above share one author, that name and email are used. A single
 commit also keeps its author date; several commits by the same author are dated
 now, ignoring `GIT_AUTHOR_DATE`. Differing authors, or no usable author, leave
 the author to Git's usual identity. `--message` does not change this.
 
 The workspace commits texv creates name the subtree and the project. A project id
-is shown as `Overleaf <id>`; a Git remote is shown by its name.
+is shown as `Overleaf <id>`; a Git remote or URL is shown by its name or URL.
 
 - Pull: `chore: merge <prefix> from <project>`
 - Recorded push: `chore: record sync of <prefix> to <project>`

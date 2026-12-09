@@ -3,6 +3,7 @@ mod config;
 mod exclude;
 mod message;
 mod preview;
+mod provider;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -18,9 +19,10 @@ use anyhow::{Context, Result, anyhow, ensure};
 use clap::Parser;
 
 use cli::{Cli, Command as Action};
-use config::{ConfigFormat, TOKEN};
+use config::ConfigFormat;
 use message::Authorship;
 use preview::{Preview, parse_merge_tree, parse_name_status, relative_to_prefix};
+use provider::{GitCredential, Provider};
 
 const EXIT_DETACHED: u8 = 3;
 const EXIT_IN_PROGRESS: u8 = 4;
@@ -59,12 +61,6 @@ impl From<anyhow::Error> for ExitError {
     }
 }
 
-const CREDENTIAL_KEY: &str = "credential.https://git.overleaf.com.helper";
-const CREDENTIAL_HELPER: &str = concat!(
-    "!f() { if test \"$1\" = get; then ",
-    "printf 'username=git\\npassword=%s\\n' \"$OVERLEAF_GIT_TOKEN\"; fi; }; f"
-);
-
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -79,13 +75,18 @@ fn run(cli: Cli) -> Result<(), ExitError> {
     let root = repository_root()?;
     let prefix = command_prefix(&cli.command);
     let write_config = command_write_config(&cli.command);
-    let mut git = Git { root, token: None };
+    let mut git = Git {
+        root,
+        credential: None,
+    };
     let resolved = config::resolve(
         &git.root,
         config::Overrides {
+            provider: cli.provider,
             project: cli.project.as_deref(),
             project_id: cli.project_id.as_deref(),
             remote: cli.remote.as_deref(),
+            url: cli.url.as_deref(),
             branch: cli.branch.as_deref(),
             prefix: prefix.as_deref(),
         },
@@ -94,27 +95,27 @@ fn run(cli: Cli) -> Result<(), ExitError> {
         Some(format) => Some(config::prepare_write(&git.root, format, &resolved)?),
         None => None,
     };
-    if !resolved.target.starts_with("https://git.overleaf.com/") {
+    if let Some(remote) = resolved.provider.target().remote_name() {
         let status = git
             .command()
-            .args(["remote", "get-url", "--", &resolved.target])
+            .args(["remote", "get-url", "--", remote])
             .stdout(std::process::Stdio::null())
             .status()
             .context("could not check the Git remote")?;
         if !status.success() {
             return Err(anyhow!(
-                "no Git remote named '{}'; add the remote or set project_id",
-                resolved.target
+                "no Git remote named '{remote}'; add the remote or configure project_id/url"
             )
             .into());
         }
     }
-    git.token = config::token(&git.root)?;
+    git.credential = resolved.provider.load_credential(&git.root)?;
     match cli.command {
         Action::Init { .. } => {
             git.ensure_excludes()?;
             git.warn_tracked_artifacts(&resolved.prefix)?;
-            let remote_ref = git.remote_branch(&resolved.target, resolved.branch.as_deref())?;
+            let remote_ref =
+                git.remote_branch(resolved.provider.target_str(), resolved.branch.as_deref())?;
             let prefix = format!("--prefix={}", resolved.prefix);
             git.run(
                 &[
@@ -122,7 +123,7 @@ fn run(cli: Cli) -> Result<(), ExitError> {
                     "add",
                     &prefix,
                     "--",
-                    &resolved.target,
+                    resolved.provider.target_str(),
                     &remote_ref,
                 ],
                 "subtree add failed",
@@ -144,7 +145,7 @@ fn run(cli: Cli) -> Result<(), ExitError> {
                 None => None,
             };
             // Local repairs and refusals happen before `remote_branch`, which
-            // may contact Overleaf to resolve the default branch. Status and
+            // may contact the upstream to resolve the default branch. Status and
             // dry-run report the same conditions without writing excludes or
             // refusing.
             if !dry_run {
@@ -155,9 +156,10 @@ fn run(cli: Cli) -> Result<(), ExitError> {
             if !dry_run {
                 git.refuse_unsafe_sync(&resolved.prefix, push)?;
             }
-            let remote_ref = git.remote_branch(&resolved.target, resolved.branch.as_deref())?;
+            let remote_ref =
+                git.remote_branch(resolved.provider.target_str(), resolved.branch.as_deref())?;
             git.sync(
-                &resolved.target,
+                &resolved.provider,
                 &remote_ref,
                 &resolved.prefix,
                 push,
@@ -169,8 +171,9 @@ fn run(cli: Cli) -> Result<(), ExitError> {
         Action::Status { json, .. } => {
             git.require_committed_directory(&resolved.prefix)?;
             git.warn_tracked_artifacts(&resolved.prefix)?;
-            let remote_ref = git.remote_branch(&resolved.target, resolved.branch.as_deref())?;
-            git.status(&resolved.target, &remote_ref, &resolved.prefix, json)?;
+            let remote_ref =
+                git.remote_branch(resolved.provider.target_str(), resolved.branch.as_deref())?;
+            git.status(&resolved.provider, &remote_ref, &resolved.prefix, json)?;
             Ok(())
         }
     }
@@ -219,18 +222,15 @@ struct Publication<'a> {
 
 struct Git {
     root: PathBuf,
-    token: Option<String>,
+    credential: Option<GitCredential>,
 }
 
 impl Git {
     fn command(&self) -> Command {
         let mut command = Command::new("git");
         command.current_dir(&self.root);
-        if let Some(token) = &self.token {
-            command
-                .env(TOKEN, token)
-                .args(["-c", &format!("{CREDENTIAL_KEY}=")])
-                .args(["-c", &format!("{CREDENTIAL_KEY}={CREDENTIAL_HELPER}")]);
+        if let Some(credential) = &self.credential {
+            credential.apply(&mut command);
         }
         command
     }
@@ -272,29 +272,30 @@ impl Git {
 
     fn sync(
         &self,
-        target: &str,
+        provider: &Provider,
         reference: &str,
         directory: &str,
         push: bool,
         dry_run: bool,
         message: Option<&str>,
     ) -> Result<()> {
-        let upstream = self.fetched_upstream(target, reference, directory, push)?;
+        let upstream = self.fetched_upstream(provider, reference, directory, push)?;
         if dry_run {
-            return self.print_dry_run(target, reference, directory, &upstream, push, message);
+            return self.print_dry_run(provider, reference, directory, &upstream, push, message);
         }
         // Subjects are taken from this commit, before the pull merge advances HEAD.
         let head = push
             .then(|| self.read(&["rev-parse", "HEAD"], "could not resolve HEAD"))
             .transpose()?;
         let imports = push.then(|| self.subtree_imports(directory)).transpose()?;
+        let label = provider.display_label();
         self.run(
             &[
                 "subtree",
                 "merge",
                 &format!("--prefix={directory}"),
                 "-m",
-                &message::pull_message(directory, target),
+                &message::pull_message(directory, &label),
                 "--",
                 &upstream,
             ],
@@ -303,7 +304,7 @@ impl Git {
         if let (Some(head), Some(imports)) = (head, imports) {
             let local_tree = format!("HEAD:{directory}");
             self.publish(
-                target,
+                provider,
                 reference,
                 &local_tree,
                 &Publication {
@@ -318,9 +319,15 @@ impl Git {
         Ok(())
     }
 
-    fn status(&self, target: &str, reference: &str, directory: &str, json: bool) -> Result<()> {
-        let upstream = self.fetched_upstream(target, reference, directory, false)?;
-        let preview = self.preview(target, reference, directory, &upstream)?;
+    fn status(
+        &self,
+        provider: &Provider,
+        reference: &str,
+        directory: &str,
+        json: bool,
+    ) -> Result<()> {
+        let upstream = self.fetched_upstream(provider, reference, directory, false)?;
+        let preview = self.preview(provider, reference, directory, &upstream)?;
         if json {
             println!("{}", preview.to_json()?);
         } else {
@@ -331,14 +338,14 @@ impl Git {
 
     fn print_dry_run(
         &self,
-        target: &str,
+        provider: &Provider,
         reference: &str,
         directory: &str,
         upstream: &str,
         push: bool,
         message: Option<&str>,
     ) -> Result<()> {
-        let preview = self.preview(target, reference, directory, upstream)?;
+        let preview = self.preview(provider, reference, directory, upstream)?;
         let head_tree = format!("HEAD:{directory}");
         let incoming_diff = self.read_display(
             &["diff", "--find-renames", &preview.last_sync, upstream],
@@ -388,26 +395,29 @@ impl Git {
     /// The fetch stores the commit object and does not update refs or `FETCH_HEAD`.
     fn fetched_upstream(
         &self,
-        target: &str,
+        provider: &Provider,
         reference: &str,
         directory: &str,
         push: bool,
     ) -> Result<String> {
+        let target = provider.target_str();
         self.require_committed_directory(directory)?;
         let imports = self.subtree_imports(directory)?;
-        if push && !target.starts_with("https://git.overleaf.com/") {
-            let fetch_url = self.read(
-                &["remote", "get-url", "--", target],
-                "could not resolve the remote fetch URL",
-            )?;
-            let push_urls = self.read(
-                &["remote", "get-url", "--push", "--all", "--", target],
-                "could not resolve the remote push URL",
-            )?;
-            ensure!(
-                fetch_url == push_urls,
-                "sync requires the same fetch and push URL for the selected remote"
-            );
+        if push {
+            if let Some(remote) = provider.target().remote_name() {
+                let fetch_url = self.read(
+                    &["remote", "get-url", "--", remote],
+                    "could not resolve the remote fetch URL",
+                )?;
+                let push_urls = self.read(
+                    &["remote", "get-url", "--push", "--all", "--", remote],
+                    "could not resolve the remote push URL",
+                )?;
+                ensure!(
+                    fetch_url == push_urls,
+                    "sync requires the same fetch and push URL for the selected remote"
+                );
+            }
         }
         let advertised = self.read(
             &[
@@ -460,7 +470,7 @@ impl Git {
 
     fn preview(
         &self,
-        target: &str,
+        provider: &Provider,
         reference: &str,
         directory: &str,
         upstream: &str,
@@ -524,7 +534,8 @@ impl Git {
         let refusal =
             preview::sync_refusal(detached_head, unfinished.as_deref(), &conflict_markers);
         Ok(Preview {
-            target: target.to_owned(),
+            provider: provider.kind().as_str().to_owned(),
+            target: provider.target_str().to_owned(),
             prefix: directory.to_owned(),
             branch: reference.to_owned(),
             upstream: upstream.to_owned(),
@@ -821,11 +832,12 @@ impl Git {
 
     fn publish(
         &self,
-        target: &str,
+        provider: &Provider,
         reference: &str,
         local_tree: &str,
         request: &Publication<'_>,
     ) -> Result<()> {
+        let target = provider.target_str();
         let tree = self.read(
             &["rev-parse", "--verify", local_tree],
             "could not resolve the merged subtree tree",
@@ -853,7 +865,7 @@ impl Git {
         // later sync then failed until `git merge --abort`.
         self.record_publication(
             &publication,
-            &message::record_message(request.directory, target),
+            &message::record_message(request.directory, &provider.display_label()),
         )?;
         self.run(
             &[
@@ -863,7 +875,7 @@ impl Git {
                 target,
                 &format!("{publication}:{reference}"),
             ],
-            "Overleaf push failed",
+            "subtree push failed",
         )
     }
 
@@ -1031,7 +1043,7 @@ impl Git {
         let output = child.wait_with_output().context("could not run Git")?;
         ensure!(
             output.status.success(),
-            "could not create the Overleaf commit ({})",
+            "could not create the publication commit ({})",
             output.status
         );
         let oid = String::from_utf8(output.stdout)
@@ -1040,7 +1052,7 @@ impl Git {
             .to_owned();
         ensure!(
             message::is_oid(&oid),
-            "could not create the Overleaf commit"
+            "could not create the publication commit"
         );
         Ok(oid)
     }
@@ -1062,11 +1074,11 @@ impl Git {
                 "-m",
                 message,
             ],
-            "could not record the Overleaf commit in the workspace",
+            "could not record the publication commit in the workspace",
         )?;
         self.run(
             &["update-ref", "-m", message, "HEAD", &commit, &head],
-            "could not record the Overleaf commit in the workspace",
+            "could not record the publication commit in the workspace",
         )
     }
 

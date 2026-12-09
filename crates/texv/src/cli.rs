@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::config::ConfigFormat;
+use crate::provider::ProviderKind;
 
 #[derive(Parser)]
 #[command(
@@ -8,7 +9,9 @@ use crate::config::ConfigFormat;
     about,
     after_long_help = "\
 Examples:
-  texv init paper
+  texv init paper --project-id 1234567890abcdef12345678
+  texv init paper --remote origin
+  texv init paper --url ../paper.git
   texv sync
   texv sync --dry-run
   texv sync --push
@@ -16,15 +19,23 @@ Examples:
   texv sync --push --prefix docs/paper"
 )]
 pub struct Cli {
+    /// Upstream provider (overleaf or git), overriding the config file
+    #[arg(long, global = true, value_enum)]
+    pub provider: Option<ProviderKind>,
+
     /// Overleaf project ID, overriding the config file
-    #[arg(long, global = true, conflicts_with = "remote")]
+    #[arg(long, global = true, conflicts_with_all = ["remote", "url"])]
     pub project_id: Option<String>,
 
-    /// Use an existing Git remote instead of the configured project
-    #[arg(long, global = true)]
+    /// Existing Git remote name, overriding the config file
+    #[arg(long, global = true, conflicts_with_all = ["project_id", "url"])]
     pub remote: Option<String>,
 
-    /// Branch in the Overleaf repository (default: configured branch, or the remote HEAD)
+    /// Git repository URL or local path, overriding the config file
+    #[arg(long, global = true, conflicts_with_all = ["project_id", "remote"])]
+    pub url: Option<String>,
+
+    /// Branch in the upstream repository (default: configured branch, or the remote HEAD)
     #[arg(long, global = true)]
     pub branch: Option<String>,
 
@@ -55,7 +66,7 @@ impl From<WriteConfig> for ConfigFormat {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Import an Overleaf project into a new subtree
+    /// Import an upstream project into a new subtree
     Init {
         /// Record the project settings used for this import
         #[arg(long, value_name = "FORMAT")]
@@ -69,9 +80,9 @@ pub enum Command {
         #[arg(value_name = "PREFIX", conflicts_with = "prefix")]
         directory: Option<String>,
     },
-    /// Pull Overleaf changes and optionally push committed subtree changes.
+    /// Pull upstream changes and optionally push committed subtree changes.
     ///
-    /// Refuses to contact Overleaf when HEAD is detached, a merge or rebase is
+    /// Refuses to contact the upstream when HEAD is detached, a merge or rebase is
     /// in progress, or a file under the subtree contains conflict markers.
     #[command(after_long_help = "\
 Examples:
@@ -96,7 +107,7 @@ Exit codes:
         #[arg(long)]
         push: bool,
 
-        /// Message for the commit created on the Overleaf branch
+        /// Message for the commit created on the upstream branch
         #[arg(short, long, requires = "push", value_name = "MESSAGE")]
         message: Option<String>,
 

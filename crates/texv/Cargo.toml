@@ -1,6 +1,6 @@
 [package]
 name = "texv"
-description = "Synchronize an Overleaf project as a Git subtree"
+description = "Synchronize a LaTeX project as a Git subtree"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
