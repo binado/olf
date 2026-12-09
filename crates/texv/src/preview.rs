@@ -19,6 +19,7 @@ impl FileChange {
 }
 
 #[derive(Debug, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Preview {
     pub(crate) target: String,
     pub(crate) prefix: String,
@@ -366,7 +367,7 @@ mod tests {
                 previous_path: Some("old.tex".into()),
             }]
         );
-        assert!(parse_name_status("").unwrap().is_empty());
+        assert_eq!(parse_name_status("").unwrap().as_slice(), []);
         assert!(parse_name_status("M\0").is_err());
     }
 
@@ -458,7 +459,10 @@ refusal: none",
         assert_eq!(value["conflict_files"][0].as_str(), Some("main.tex"));
         assert_eq!(value["detached_head"].as_bool(), Some(false));
         assert!(value["unfinished"].is_null());
-        assert!(value["conflict_markers"].as_array().unwrap().is_empty());
+        assert_eq!(
+            value["conflict_markers"].as_array().unwrap().as_slice(),
+            [] as [serde_json::Value; 0]
+        );
         assert_eq!(value["staged_changes"].as_bool(), Some(false));
         assert!(value["refusal"].is_null());
     }

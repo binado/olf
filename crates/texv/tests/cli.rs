@@ -1270,6 +1270,7 @@ fn warns_when_latex_artifacts_are_already_tracked() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn status_and_dry_run_report_changes_without_writing() {
     let repos = Repositories::new();
     let workspace = &repos.workspace;
@@ -1285,18 +1286,25 @@ fn status_and_dry_run_report_changes_without_writing() {
     assert_eq!(clean_json["prefix"].as_str(), Some("docs/my paper"));
     assert_eq!(clean_json["branch"].as_str(), Some("refs/heads/main"));
     assert_eq!(clean_json["incoming_commits"].as_u64(), Some(0));
-    assert!(clean_json["incoming"].as_array().unwrap().is_empty());
-    assert!(clean_json["outgoing"].as_array().unwrap().is_empty());
+    assert_eq!(
+        clean_json["incoming"].as_array().unwrap().as_slice(),
+        [] as [serde_json::Value; 0]
+    );
+    assert_eq!(
+        clean_json["outgoing"].as_array().unwrap().as_slice(),
+        [] as [serde_json::Value; 0]
+    );
     assert_eq!(clean_json["would_conflict"].as_bool(), Some(false));
     assert_eq!(clean_json["would_publish"].as_bool(), Some(false));
     assert_eq!(clean_json["worktree_dirty"].as_bool(), Some(false));
     assert_eq!(clean_json["detached_head"].as_bool(), Some(false));
     assert!(clean_json["unfinished"].is_null());
-    assert!(
+    assert_eq!(
         clean_json["conflict_markers"]
             .as_array()
             .unwrap()
-            .is_empty()
+            .as_slice(),
+        [] as [serde_json::Value; 0]
     );
     assert_eq!(clean_json["staged_changes"].as_bool(), Some(false));
     assert!(clean_json["refusal"].is_null());
@@ -1352,7 +1360,10 @@ fn status_and_dry_run_report_changes_without_writing() {
     assert_eq!(value["outgoing"][0]["path"].as_str(), Some("notes.tex"));
     assert_eq!(value["would_conflict"].as_bool(), Some(false));
     assert_eq!(value["would_publish"].as_bool(), Some(true));
-    assert!(value["conflict_files"].as_array().unwrap().is_empty());
+    assert_eq!(
+        value["conflict_files"].as_array().unwrap().as_slice(),
+        [] as [serde_json::Value; 0]
+    );
     assert_repo_unchanged(workspace, &repos.remote, &before);
 
     let dry_run = texv(
@@ -1501,7 +1512,10 @@ fn status_uses_the_published_commit_as_the_last_sync() {
     assert_eq!(value["upstream"].as_str(), Some(upstream.as_str()));
     assert_eq!(value["incoming_commits"].as_u64(), Some(1));
     assert_eq!(value["incoming"][0]["path"].as_str(), Some("main.tex"));
-    assert!(value["outgoing"].as_array().unwrap().is_empty());
+    assert_eq!(
+        value["outgoing"].as_array().unwrap().as_slice(),
+        [] as [serde_json::Value; 0]
+    );
     assert_eq!(value["would_publish"].as_bool(), Some(false));
     assert_eq!(value["would_conflict"].as_bool(), Some(false));
     assert_repo_unchanged(workspace, &repos.remote, &before);

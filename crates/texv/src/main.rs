@@ -12,6 +12,8 @@ use std::{
     process::{Command, ExitCode, Stdio},
 };
 
+use std::fmt::Write as _;
+
 use anyhow::{Context, Result, anyhow, ensure};
 use clap::Parser;
 
@@ -233,6 +235,7 @@ impl Git {
         command
     }
 
+    #[allow(clippy::single_match_else)]
     fn remote_branch(&self, target: &str, branch: Option<&str>) -> Result<String> {
         let reference = match branch {
             Some(branch) => format!("refs/heads/{branch}"),
@@ -382,7 +385,7 @@ impl Git {
     }
 
     /// Resolve the remote commit after the subtree provenance checks.
-    /// The fetch stores the commit object and does not update refs or FETCH_HEAD.
+    /// The fetch stores the commit object and does not update refs or `FETCH_HEAD`.
     fn fetched_upstream(
         &self,
         target: &str,
@@ -1387,7 +1390,7 @@ fn format_conflicts(directory: &str, push: bool, paths: &[String]) -> String {
         message.push_str(path);
     }
     if paths.len() > shown {
-        message.push_str(&format!("\n  and {} more", paths.len() - shown));
+        let _ = write!(message, "\n  and {} more", paths.len() - shown);
     }
     message
         .push_str("\nhint: remove the <<<<<<<, =======, and >>>>>>> lines, commit, then retry\n  ");
