@@ -3,9 +3,9 @@
 pub const BLOCK_START: &str = "# >>> texv (managed by texv; edits inside are overwritten)";
 pub const BLOCK_END: &str = "# <<< texv";
 
-/// Patterns texv owns inside the managed block. `.env` holds the Overleaf token.
+/// Patterns texv owns inside the managed block. `.env` can hold provider tokens.
 /// The rest are LaTeX build artifacts that should not show up in `git status`
-/// or be published back to Overleaf.
+/// or be published back to the upstream repository.
 pub const PATTERNS: &[&str] = &[
     ".env",
     "*.aux",

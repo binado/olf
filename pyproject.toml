@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "texv"
 dynamic = ["version"]
-description = "Synchronize an Overleaf project as a Git subtree"
+description = "Synchronize a LaTeX project as a Git subtree"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE-MIT"]

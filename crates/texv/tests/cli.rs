@@ -16,6 +16,16 @@ struct Repositories {
 
 impl Repositories {
     fn new() -> Self {
+        let repos = Self::without_config();
+        commit(
+            &repos.workspace,
+            "texv.toml",
+            "provider = \"git\"\nremote = \"overleaf\"\n",
+        );
+        repos
+    }
+
+    fn without_config() -> Self {
         let temp = TempDir::new().unwrap();
         let workspace = temp.path().join("workspace");
         let upstream = temp.path().join("upstream");
@@ -176,7 +186,7 @@ fn init_and_sync_accept_prefix_as_a_flag_or_a_positional() {
 
 #[test]
 fn config_prefix_and_branch_apply_when_flags_are_omitted() {
-    let repos = Repositories::new();
+    let repos = Repositories::without_config();
     let workspace = &repos.workspace;
     git(
         &repos.remote,
@@ -184,7 +194,7 @@ fn config_prefix_and_branch_apply_when_flags_are_omitted() {
     );
     fs::write(
         workspace.join("texv.toml"),
-        "prefix = \"docs/my paper\"\nbranch = \"main\"\n",
+        "remote = \"overleaf\"\nprefix = \"docs/my paper\"\nbranch = \"main\"\n",
     )
     .unwrap();
     success(&texv(workspace, &["init"]));
@@ -199,7 +209,7 @@ fn config_prefix_and_branch_apply_when_flags_are_omitted() {
 
 #[test]
 fn pyproject_project_id_is_used_when_texv_toml_is_absent() {
-    let repos = Repositories::new();
+    let repos = Repositories::without_config();
     let workspace = &repos.workspace;
     fs::write(
         workspace.join("pyproject.toml"),
@@ -231,8 +241,8 @@ prefix = \"notes\"
 
 #[test]
 fn named_projects_keep_separate_prefixes_and_remotes() {
-    let repos = Repositories::new();
-    let other = Repositories::new();
+    let repos = Repositories::without_config();
+    let other = Repositories::without_config();
     let workspace = &repos.workspace;
     git(
         workspace,
@@ -277,7 +287,7 @@ prefix = \"paper\"
 
 #[test]
 fn rejects_a_url_project_id_and_names_a_missing_remote() {
-    let repos = Repositories::new();
+    let repos = Repositories::without_config();
     let workspace = &repos.workspace;
     let output = texv(
         workspace,
@@ -301,7 +311,7 @@ fn rejects_a_url_project_id_and_names_a_missing_remote() {
 
     let output = texv(workspace, &["init"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no Git remote named 'overleaf'"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no upstream configured"));
 }
 
 #[test]
@@ -324,7 +334,7 @@ fn refuses_when_texv_toml_and_pyproject_both_define_config() {
 
 #[test]
 fn write_config_rejects_an_inline_projects_table_before_import() {
-    let repos = Repositories::new();
+    let repos = Repositories::without_config();
     let workspace = &repos.workspace;
     let head = git(workspace, &["rev-parse", "HEAD"]);
     fs::write(
@@ -345,9 +355,13 @@ fn write_config_rejects_an_inline_projects_table_before_import() {
 
 #[test]
 fn write_config_preserves_pyproject_and_later_commands_use_it() {
-    let repos = Repositories::new();
+    let repos = Repositories::without_config();
     let workspace = &repos.workspace;
-    fs::write(workspace.join("texv.toml"), "prefix = \"paper\"\n").unwrap();
+    fs::write(
+        workspace.join("texv.toml"),
+        "remote = \"overleaf\"\nprefix = \"paper\"\n",
+    )
+    .unwrap();
     let blocked = texv(workspace, &["init", "other", "--write-config", "pyproject"]);
     assert!(!blocked.status.success());
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("--write-config texv"));
@@ -366,11 +380,21 @@ line-length = 100
     fs::write(workspace.join("pyproject.toml"), original).unwrap();
     success(&texv(
         workspace,
-        &["init", "--prefix", "notes", "--write-config", "pyproject"],
+        &[
+            "init",
+            "--remote",
+            "overleaf",
+            "--prefix",
+            "notes",
+            "--write-config",
+            "pyproject",
+        ],
     ));
     let text = fs::read_to_string(workspace.join("pyproject.toml")).unwrap();
     assert!(text.starts_with(original), "{text}");
     assert!(text.contains("[tool.texv]\n"));
+    assert!(text.contains("provider = \"git\"\n"));
+    assert!(text.contains("remote = \"overleaf\"\n"));
     assert!(text.contains("prefix = \"notes\"\n"));
     assert!(text.contains("# linting\n"));
     assert!(text.contains("line-length = 100\n"));
@@ -445,7 +469,7 @@ fn existing_subtree_conflict_leaves_remote_untouched() {
 
 #[test]
 fn selects_project_from_repo_root_and_accepts_cli_override() {
-    let repos = Repositories::new();
+    let repos = Repositories::without_config();
     let workspace = &repos.workspace;
     fs::write(workspace.join("texv.toml"), "project_id = \"configured\"\n").unwrap();
     fs::write(workspace.join(".env"), "OVERLEAF_GIT_TOKEN='test token'\n").unwrap();
@@ -480,8 +504,18 @@ fn selects_project_from_repo_root_and_accepts_cli_override() {
 fn credential_helper_uses_env_or_dotenv_and_is_scoped_to_overleaf() {
     use std::os::unix::fs::PermissionsExt;
 
-    let repos = Repositories::new();
+    let repos = Repositories::without_config();
     let workspace = &repos.workspace;
+    commit(
+        workspace,
+        "texv.toml",
+        "provider = \"overleaf\"\nproject_id = \"configured\"\n",
+    );
+    let rewrite = format!("url.{}.insteadOf", repos.remote.display());
+    git(
+        workspace,
+        &["config", &rewrite, "https://git.overleaf.com/configured"],
+    );
     success(&texv(workspace, &["init"]));
     fs::write(
         workspace.join(".env"),
@@ -860,7 +894,7 @@ fn retries_a_rejected_push_with_a_same_name_upstream_directory() {
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     let output = texv(workspace, &["sync", "--push"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Overleaf push failed"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("subtree push failed"));
     assert_eq!(git(&repos.remote, &["rev-parse", "main"]), upstream);
 
     fs::remove_file(hook).unwrap();
@@ -1282,6 +1316,7 @@ fn status_and_dry_run_report_changes_without_writing() {
     let clean = texv(&nested, &["status", "--json", "--prefix", "docs/my paper"]);
     success(&clean);
     let clean_json: serde_json::Value = serde_json::from_slice(&clean.stdout).unwrap();
+    assert_eq!(clean_json["provider"].as_str(), Some("git"));
     assert_eq!(clean_json["target"].as_str(), Some("overleaf"));
     assert_eq!(clean_json["prefix"].as_str(), Some("docs/my paper"));
     assert_eq!(clean_json["branch"].as_str(), Some("refs/heads/main"));
@@ -1840,14 +1875,19 @@ fn dry_run_does_not_rewrite_the_exclude_file() {
 
 #[test]
 fn status_and_dry_run_follow_configured_prefix_project_and_remote() {
-    let repos = Repositories::new();
+    let repos = Repositories::without_config();
     let workspace = &repos.workspace;
-    fs::write(workspace.join("texv.toml"), "prefix = \"docs/my paper\"\n").unwrap();
+    fs::write(
+        workspace.join("texv.toml"),
+        "remote = \"overleaf\"\nprefix = \"docs/my paper\"\n",
+    )
+    .unwrap();
     success(&texv(workspace, &["init"]));
 
     let status = texv(workspace, &["status", "--json"]);
     success(&status);
     let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(json["provider"].as_str(), Some("git"));
     assert_eq!(json["prefix"].as_str(), Some("docs/my paper"));
     assert_eq!(json["target"].as_str(), Some("overleaf"));
 
@@ -1859,10 +1899,11 @@ fn status_and_dry_run_follow_configured_prefix_project_and_remote() {
     let dry_run = texv(workspace, &["sync", "--dry-run"]);
     success(&dry_run);
     let text = stdout(&dry_run);
+    assert!(text.contains("provider: git"), "{text}");
     assert!(text.contains("target: overleaf"), "{text}");
     assert!(text.contains("prefix: docs/my paper"), "{text}");
 
-    let other = Repositories::new();
+    let other = Repositories::without_config();
     let workspace = &other.workspace;
     git(
         workspace,
@@ -2347,7 +2388,7 @@ fn rejected_push_retry_keeps_unpublished_subjects() {
     let upstream = git(&repos.remote, &["rev-parse", "main"]);
     let output = texv(workspace, &["sync", "--push"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Overleaf push failed"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("subtree push failed"));
     assert_eq!(git(&repos.remote, &["rev-parse", "main"]), upstream);
 
     commit_file(
@@ -2443,4 +2484,256 @@ fn dry_run_push_shows_the_publication_message() {
         "{incoming_text}"
     );
     assert!(!incoming_text.contains(&format!("texv-source: {head}")));
+}
+
+#[test]
+fn git_provider_syncs_directly_with_a_url_and_relative_local_path() {
+    let repos = Repositories::without_config();
+    let workspace = &repos.workspace;
+    git(workspace, &["remote", "remove", "overleaf"]);
+    commit(
+        workspace,
+        "texv.toml",
+        "provider = \"git\"\nurl = \"../remote.git\"\nprefix = \"paper\"\n",
+    );
+    let nested = workspace.join("nested");
+    fs::create_dir(&nested).unwrap();
+
+    success(&texv(&nested, &["init"]));
+    assert_eq!(
+        fs::read_to_string(workspace.join("paper/main.tex")).unwrap(),
+        "original"
+    );
+
+    repos.publish_upstream("main.tex", "upstream edit");
+    commit(workspace, "paper/local.tex", "local edit");
+
+    let status = texv(&nested, &["status", "--json"]);
+    success(&status);
+    let value: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(value["provider"].as_str(), Some("git"));
+    assert_eq!(value["target"].as_str(), Some("../remote.git"));
+    assert_eq!(value["would_publish"].as_bool(), Some(true));
+
+    success(&texv(&nested, &["sync", "--push"]));
+    assert_eq!(
+        git(&repos.remote, &["show", "main:main.tex"]),
+        "upstream edit"
+    );
+    assert_eq!(
+        git(&repos.remote, &["show", "main:local.tex"]),
+        "local edit"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn git_provider_does_not_inject_overleaf_credentials() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repos = Repositories::new();
+    let workspace = &repos.workspace;
+    success(&texv(workspace, &["init"]));
+    fs::write(workspace.join(".env"), "OVERLEAF_GIT_TOKEN=secret\n").unwrap();
+
+    let hook = workspace.join(".git/hooks/pre-push");
+    fs::write(
+        &hook,
+        r"#!/bin/sh
+set -eu
+if printf 'protocol=https\nhost=git.overleaf.com\n\n' | git credential fill >/dev/null 2>&1; then
+    exit 1
+fi
+",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    commit(workspace, "paper/local.tex", "local");
+    let mut command = texv_command(workspace);
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["sync", "--push"]);
+    success(&command.output().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn overleaf_provider_supports_custom_base_url_with_path_and_token_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repos = Repositories::without_config();
+    let workspace = &repos.workspace;
+    commit(
+        workspace,
+        "texv.toml",
+        "\
+provider = \"overleaf\"
+project_id = \"abc123\"
+
+[providers.overleaf]
+base_url = \"https://overleaf.example.edu/git/\"
+token_env = \"UNI_OVERLEAF_TOKEN\"
+",
+    );
+    let rewrite = format!("url.{}.insteadOf", repos.remote.display());
+    git(
+        workspace,
+        &[
+            "config",
+            &rewrite,
+            "https://overleaf.example.edu/git/abc123",
+        ],
+    );
+    success(&texv(workspace, &["init"]));
+
+    fs::write(workspace.join(".env"), "UNI_OVERLEAF_TOKEN='uni dotenv'\n").unwrap();
+    let hook = workspace.join(".git/hooks/pre-push");
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+set -eu
+actual=$(printf 'protocol=https\nhost=overleaf.example.edu\npath=git/abc123\n\n' | git credential fill)
+expected=$(printf 'protocol=https\nhost=overleaf.example.edu\npath=git/abc123\nusername=git\npassword=%s\n' "$EXPECTED_TOKEN")
+test "$actual" = "$expected"
+if printf 'protocol=https\nhost=overleaf.example.edu\npath=other/repo\n\n' | git credential fill >/dev/null 2>&1; then
+    exit 1
+fi
+if printf 'protocol=https\nhost=example.invalid\n\n' | git credential fill >/dev/null 2>&1; then
+    exit 1
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (exported, expected) in [(None, "uni dotenv"), (Some("uni env"), "uni env")] {
+        commit(workspace, "paper/local.tex", expected);
+        let mut command = texv_command(workspace);
+        command
+            .env("EXPECTED_TOKEN", expected)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(["sync", "--push"]);
+        if let Some(token) = exported {
+            command.env("UNI_OVERLEAF_TOKEN", token);
+        }
+        let output = command.output().unwrap();
+        success(&output);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(expected));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+}
+
+#[test]
+fn named_projects_mix_overleaf_and_git_providers_with_shared_provider_settings() {
+    let paper = Repositories::without_config();
+    let notes = Repositories::without_config();
+    let workspace = &paper.workspace;
+
+    let rewrite = format!("url.{}.insteadOf", paper.remote.display());
+    git(
+        workspace,
+        &["config", &rewrite, "https://overleaf.myuni.edu/git/abc123"],
+    );
+    commit(
+        workspace,
+        "texv.toml",
+        &format!(
+            "\
+[providers.overleaf]
+base_url = \"https://overleaf.myuni.edu/git\"
+
+[projects.paper]
+provider = \"overleaf\"
+project_id = \"abc123\"
+prefix = \"paper\"
+
+[projects.notes]
+provider = \"git\"
+url = \"{}\"
+prefix = \"notes\"
+",
+            notes.remote.display()
+        ),
+    );
+
+    success(&texv(workspace, &["init", "--project", "paper"]));
+    success(&texv(workspace, &["init", "--project", "notes"]));
+
+    let paper_status = texv(workspace, &["status", "--json", "--project", "paper"]);
+    success(&paper_status);
+    let paper_json: serde_json::Value = serde_json::from_slice(&paper_status.stdout).unwrap();
+    assert_eq!(paper_json["provider"].as_str(), Some("overleaf"));
+    assert_eq!(
+        paper_json["target"].as_str(),
+        Some("https://overleaf.myuni.edu/git/abc123")
+    );
+
+    let notes_status = texv(workspace, &["status", "--json", "--project", "notes"]);
+    success(&notes_status);
+    let notes_json: serde_json::Value = serde_json::from_slice(&notes_status.stdout).unwrap();
+    assert_eq!(notes_json["provider"].as_str(), Some("git"));
+
+    paper.publish_upstream("main.tex", "paper upstream");
+    notes.publish_upstream("main.tex", "notes upstream");
+    commit(workspace, "paper/local.tex", "paper local");
+    commit(workspace, "notes/local.tex", "notes local");
+
+    success(&texv(workspace, &["sync", "--push", "--project", "paper"]));
+    success(&texv(workspace, &["sync", "--push", "--project", "notes"]));
+    assert_eq!(
+        git(&paper.remote, &["show", "main:local.tex"]),
+        "paper local"
+    );
+    assert_eq!(
+        git(&notes.remote, &["show", "main:local.tex"]),
+        "notes local"
+    );
+}
+
+#[test]
+fn write_config_persists_provider_and_preserves_providers_table() {
+    let repos = Repositories::without_config();
+    let workspace = &repos.workspace;
+    let rewrite = format!("url.{}.insteadOf", repos.remote.display());
+    git(
+        workspace,
+        &["config", &rewrite, "https://overleaf.myuni.edu/abc123"],
+    );
+    fs::write(
+        workspace.join("texv.toml"),
+        "\
+# shared settings
+[providers.overleaf]
+base_url = \"https://overleaf.myuni.edu\"
+",
+    )
+    .unwrap();
+    success(&texv(
+        workspace,
+        &[
+            "init",
+            "--project-id",
+            "abc123",
+            "--prefix",
+            "thesis",
+            "--write-config",
+            "texv",
+        ],
+    ));
+    let written = fs::read_to_string(workspace.join("texv.toml")).unwrap();
+    assert!(written.contains("# shared settings\n"), "{written}");
+    assert!(written.contains("[providers.overleaf]\n"), "{written}");
+    assert!(written.contains("provider = \"overleaf\"\n"), "{written}");
+    assert!(written.contains("project_id = \"abc123\"\n"), "{written}");
+    assert!(written.contains("prefix = \"thesis\"\n"), "{written}");
+
+    let status = texv(workspace, &["status", "--json"]);
+    success(&status);
+    let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(json["provider"].as_str(), Some("overleaf"));
+    assert_eq!(
+        json["target"].as_str(),
+        Some("https://overleaf.myuni.edu/abc123")
+    );
 }

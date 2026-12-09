@@ -26,7 +26,7 @@ pub(crate) struct HistoryCommit {
     pub(crate) author_date: String,
 }
 
-/// Author identity applied to the Overleaf commit.
+/// Author identity applied to the publication commit.
 ///
 /// `date` is set only when a single workspace commit supplies it. Several
 /// commits by one author keep the name and email and use the current time.
@@ -106,7 +106,7 @@ pub(crate) fn normalize_explicit(message: &str) -> Result<String> {
 ///
 /// One attributed commit keeps its subject. Several commits get a summary
 /// subject and a bullet list, both bounded so a long history cannot produce
-/// an unbounded Overleaf message.
+/// an unbounded publication message.
 pub(crate) fn generated_message(commits: &[HistoryCommit], prefix: &str) -> String {
     match commits {
         [] => truncate_line(&format!("chore: sync {prefix} from workspace")),
@@ -151,29 +151,20 @@ pub(crate) fn select_author(commits: &[HistoryCommit]) -> Option<Authorship> {
     })
 }
 
-pub(crate) fn pull_message(prefix: &str, target: &str) -> String {
+pub(crate) fn pull_message(prefix: &str, project_label: &str) -> String {
     truncate_line(&format!(
         "chore: merge {} from {}",
         one_line(prefix),
-        remote_label(target)
+        one_line(project_label)
     ))
 }
 
-pub(crate) fn record_message(prefix: &str, target: &str) -> String {
+pub(crate) fn record_message(prefix: &str, project_label: &str) -> String {
     truncate_line(&format!(
         "chore: record sync of {} to {}",
         one_line(prefix),
-        remote_label(target)
+        one_line(project_label)
     ))
-}
-
-pub(crate) fn remote_label(target: &str) -> String {
-    if let Some(id) = target.strip_prefix("https://git.overleaf.com/") {
-        if !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-            return one_line(&format!("Overleaf {id}"));
-        }
-    }
-    one_line(target)
 }
 
 /// Append `texv-source`, replacing an existing trailer in the last paragraph.
@@ -465,11 +456,11 @@ ada@example.com\u{1f}2020-01-02T03:04:05+00:00\0\n";
             "chore: merge paper from overleaf"
         );
         assert_eq!(
-            pull_message("paper", "https://git.overleaf.com/abc123"),
+            pull_message("paper", "Overleaf abc123"),
             "chore: merge paper from Overleaf abc123"
         );
         assert_eq!(
-            record_message("docs/my paper", "https://git.overleaf.com/abc123"),
+            record_message("docs/my paper", "Overleaf abc123"),
             "chore: record sync of docs/my paper to Overleaf abc123"
         );
         let source = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
