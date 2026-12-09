@@ -67,7 +67,7 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("olf: {error}");
+            eprintln!("texv: {error}");
             ExitCode::from(error.code)
         }
     }
@@ -200,7 +200,7 @@ fn repository_root() -> Result<PathBuf> {
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .context("could not run Git")?;
-    ensure!(output.status.success(), "run olf inside a Git worktree");
+    ensure!(output.status.success(), "run texv inside a Git worktree");
     let root = String::from_utf8(output.stdout).context("repository path must be UTF-8")?;
     Ok(PathBuf::from(
         root.trim_end_matches('\n').trim_end_matches('\r'),
@@ -1146,7 +1146,7 @@ impl Git {
         }
         let shown = artifacts.len().min(20);
         eprintln!(
-            "olf: warning: LaTeX build artifacts are already tracked under '{directory}' and can still be published"
+            "texv: warning: LaTeX build artifacts are already tracked under '{directory}' and can still be published"
         );
         for path in artifacts.iter().take(shown) {
             eprintln!("  {path}");
@@ -1357,7 +1357,7 @@ fn is_under_prefix(path: &str, directory: &str) -> bool {
 }
 
 fn sync_invocation(directory: &str, push: bool) -> String {
-    let mut command = String::from("olf sync");
+    let mut command = String::from("texv sync");
     if push {
         command.push_str(" --push");
     }

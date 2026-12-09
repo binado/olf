@@ -39,7 +39,7 @@ pub(crate) struct Preview {
     pub(crate) refusal: Option<String>,
 }
 
-/// Why `olf sync` would refuse before contacting Overleaf. Staged changes are
+/// Why `texv sync` would refuse before contacting Overleaf. Staged changes are
 /// omitted: only `sync --push` refuses them, and dry-run reports that on the
 /// push line.
 pub(crate) fn sync_refusal(
@@ -434,10 +434,11 @@ refusal: none",
         assert!(dry_run.contains("\nincoming diff:\ndiff --git a/main.tex b/main.tex\n"));
         assert!(!dry_run.contains("publish-message:"));
         assert!(dry_run.ends_with("\noutgoing diff:\n(none)"));
-        let with_message = preview.dry_run_text(true, "", "", Some("Subject\n\nolf-source: abc\n"));
+        let with_message =
+            preview.dry_run_text(true, "", "", Some("Subject\n\ntexv-source: abc\n"));
         assert!(
             with_message
-                .contains("\npublish-message:\nSubject\n\nolf-source: abc\n\nincoming diff:\n")
+                .contains("\npublish-message:\nSubject\n\ntexv-source: abc\n\nincoming diff:\n")
         );
         assert_eq!(preview.push_action(false), "no");
     }

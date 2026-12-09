@@ -8,12 +8,12 @@ use crate::config::ConfigFormat;
     about,
     after_long_help = "\
 Examples:
-  olf init paper
-  olf sync
-  olf sync --dry-run
-  olf sync --push
-  olf status
-  olf sync --push --prefix docs/paper"
+  texv init paper
+  texv sync
+  texv sync --dry-run
+  texv sync --push
+  texv status
+  texv sync --push --prefix docs/paper"
 )]
 pub struct Cli {
     /// Overleaf project ID, overriding the config file
@@ -38,16 +38,16 @@ pub struct Cli {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum WriteConfig {
-    /// olf.toml
-    Olf,
-    /// [tool.olf] in pyproject.toml
+    /// texv.toml
+    Texv,
+    /// [tool.texv] in pyproject.toml
     Pyproject,
 }
 
 impl From<WriteConfig> for ConfigFormat {
     fn from(value: WriteConfig) -> Self {
         match value {
-            WriteConfig::Olf => Self::Olf,
+            WriteConfig::Texv => Self::Texv,
             WriteConfig::Pyproject => Self::Pyproject,
         }
     }
@@ -75,11 +75,11 @@ pub enum Command {
     /// in progress, or a file under the subtree contains conflict markers.
     #[command(after_long_help = "\
 Examples:
-  olf sync
-  olf sync --push
-  olf sync --dry-run
-  olf sync --push -m 'Revise the methods'
-  olf sync --push --prefix docs/paper
+  texv sync
+  texv sync --push
+  texv sync --dry-run
+  texv sync --push -m 'Revise the methods'
+  texv sync --push --prefix docs/paper
 
 `status` and `--dry-run` report detached HEAD, an unfinished merge or rebase,
 and conflict markers in the preview. They exit 0 instead of codes 3, 4, and 5.

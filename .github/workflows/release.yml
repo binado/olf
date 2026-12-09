@@ -68,27 +68,27 @@ jobs:
               venv.create(environment, with_pip=True)
               if sys.platform == "win32":
                   python = environment / "Scripts" / "python.exe"
-                  olf = environment / "Scripts" / "olf.exe"
+                  texv = environment / "Scripts" / "texv.exe"
               else:
                   python = environment / "bin" / "python"
-                  olf = environment / "bin" / "olf"
+                  texv = environment / "bin" / "texv"
 
               subprocess.run(
                   [python, "-m", "pip", "install", "--no-index", wheel.resolve()],
                   check=True,
                   cwd=directory,
               )
-              subprocess.run([olf, "--help"], check=True, cwd=directory)
-              subprocess.run([olf, "sync", "--help"], check=True, cwd=directory)
+              subprocess.run([texv, "--help"], check=True, cwd=directory)
+              subprocess.run([texv, "sync", "--help"], check=True, cwd=directory)
               version = subprocess.check_output(
-                  [python, "-c", "from importlib.metadata import version; print(version('olf'))"],
+                  [python, "-c", "from importlib.metadata import version; print(version('texv'))"],
                   text=True,
                   cwd=directory,
               ).strip()
               cli_version = subprocess.check_output(
-                  [olf, "--version"], text=True, cwd=directory
+                  [texv, "--version"], text=True, cwd=directory
               ).strip()
-              if cli_version != f"olf {version}":
+              if cli_version != f"texv {version}":
                   raise SystemExit(f"Wheel version {version} disagrees with CLI: {cli_version}")
               tag = os.environ.get("RELEASE_TAG")
               if tag and tag != f"v{version}":

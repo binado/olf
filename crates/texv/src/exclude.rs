@@ -1,12 +1,9 @@
-//! Managed block in `.git/info/exclude`.
-//!
-//! The markers match the historical olf Python helper so an existing block is
-//! replaced in place instead of duplicated.
+//! Managed block in `.git/info/exclude`, replaced in place on each update.
 
-pub const BLOCK_START: &str = "# >>> olf (managed by olf; edits inside are overwritten)";
-pub const BLOCK_END: &str = "# <<< olf";
+pub const BLOCK_START: &str = "# >>> texv (managed by texv; edits inside are overwritten)";
+pub const BLOCK_END: &str = "# <<< texv";
 
-/// Patterns olf owns inside the managed block. `.env` holds the Overleaf token.
+/// Patterns texv owns inside the managed block. `.env` holds the Overleaf token.
 /// The rest are LaTeX build artifacts that should not show up in `git status`
 /// or be published back to Overleaf.
 pub const PATTERNS: &[&str] = &[
@@ -40,7 +37,7 @@ pub fn is_latex_artifact(path: &str) -> bool {
     })
 }
 
-/// Replace olf's block with `lines`, preserving every other line.
+/// Replace texv's block with `lines`, preserving every other line.
 pub fn replace_block(existing: &str, lines: &[&str]) -> String {
     let mut block = String::new();
     block.push_str(BLOCK_START);

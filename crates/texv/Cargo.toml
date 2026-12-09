@@ -1,5 +1,5 @@
 [package]
-name = "olf"
+name = "texv"
 description = "Synchronize an Overleaf project as a Git subtree"
 version.workspace = true
 edition.workspace = true
