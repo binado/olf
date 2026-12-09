@@ -13,7 +13,7 @@ categories = ["command-line-utilities"]
 [dependencies]
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
-dagr = "0.1"
+dagr = "0.1.1"
 dotenvy = "0.15"
 jiff = { version = "0.2", default-features = false, features = ["std", "serde"] }
 serde = { version = "1", features = ["derive"] }

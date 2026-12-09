@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Write as _},
     fs::{self, File},
     io::{ErrorKind, Read},
@@ -628,12 +628,14 @@ pub(crate) fn resolve_remove_key(
     input: &Path,
     lockfile: &Lockfile,
 ) -> Result<String> {
-    if !input.is_absolute()
-        && let Ok(normalized) = normalize_lexical(input)
-        && let Ok(direct) = path_to_posix(&normalized)
-        && lockfile.artifact.iter().any(|entry| entry.path == direct)
-    {
-        return Ok(direct);
+    if !input.is_absolute() {
+        if let Ok(normalized) = normalize_lexical(input) {
+            if let Ok(direct) = path_to_posix(&normalized) {
+                if lockfile.artifact.iter().any(|entry| entry.path == direct) {
+                    return Ok(direct);
+                }
+            }
+        }
     }
     let canon_root = canonical_root(root)?;
     let canon_cwd = canonical_cwd(cwd)?;
@@ -851,44 +853,14 @@ fn artifact_repo_path(prefix: &str, artifact_path: &str) -> String {
 }
 
 fn describe_cycle(dag: &Dag, nodes: &[ProvenanceNode], parent: Node, child: Node) -> String {
-    let mut prev: Vec<Option<Node>> = vec![None; dag.len()];
-    let mut visited = vec![false; dag.len()];
-    let mut queue = VecDeque::new();
-    visited[child.index()] = true;
-    queue.push_back(child);
-
-    while let Some(current) = queue.pop_front() {
-        if current == parent {
-            break;
-        }
-        for next in dag.children(current) {
-            if !visited[next.index()] {
-                visited[next.index()] = true;
-                prev[next.index()] = Some(current);
-                queue.push_back(next);
-            }
-        }
-    }
-
-    let mut path = Vec::new();
-    let mut cursor = Some(parent);
-    while let Some(node) = cursor {
-        path.push(node);
-        if node == child {
-            break;
-        }
-        cursor = prev[node.index()];
-    }
-    if path.last() != Some(&child) {
+    let Some(mut path) = dag.path(child, parent) else {
         return format!(
             "{} -> {}",
             nodes[parent.index()].repo_path,
             nodes[child.index()].repo_path
         );
-    }
-    path.reverse();
+    };
     path.push(child);
-
     path.into_iter()
         .map(|node| nodes[node.index()].repo_path.as_str())
         .collect::<Vec<_>>()
@@ -1022,7 +994,7 @@ fn compute_rebuild_order(
         })
         .collect();
     let (affected_sub, old_nodes) = graph.dag.subgraph(non_fresh_nodes);
-    let has_rebuild_dependencies = affected_sub.edges().next().is_some();
+    let has_rebuild_dependencies = affected_sub.edge_count() > 0;
     let rebuild_order = affected_sub
         .topological()
         .filter_map(|sub_node| {

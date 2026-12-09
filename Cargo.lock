@@ -146,9 +146,9 @@ dependencies = [
 
 [[package]]
 name = "dagr"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d426a81a6ee6ec6467f1d31237a44731bc75a29accd6748316cc04fe9f1e3ee7"
+checksum = "fc30be4d98912906de4f1e7fe6fc7f1f33f2ea8467d641fea90f4c4a90e586de"
 dependencies = [
  "petgraph",
 ]
