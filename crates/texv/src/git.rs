@@ -254,19 +254,21 @@ impl Git {
         let target = provider.target_str();
         self.require_committed_directory(directory)?;
         let imports = self.subtree_imports(directory)?;
-        if push && let Some(remote) = provider.target().remote_name() {
-            let fetch_url = self.read(
-                &["remote", "get-url", "--", remote],
-                "could not resolve the remote fetch URL",
-            )?;
-            let push_urls = self.read(
-                &["remote", "get-url", "--push", "--all", "--", remote],
-                "could not resolve the remote push URL",
-            )?;
-            ensure!(
-                fetch_url == push_urls,
-                "sync requires the same fetch and push URL for the selected remote"
-            );
+        if push {
+            if let Some(remote) = provider.target().remote_name() {
+                let fetch_url = self.read(
+                    &["remote", "get-url", "--", remote],
+                    "could not resolve the remote fetch URL",
+                )?;
+                let push_urls = self.read(
+                    &["remote", "get-url", "--push", "--all", "--", remote],
+                    "could not resolve the remote push URL",
+                )?;
+                ensure!(
+                    fetch_url == push_urls,
+                    "sync requires the same fetch and push URL for the selected remote"
+                );
+            }
         }
         let advertised = self.read(
             &[
@@ -551,12 +553,13 @@ impl Git {
                 }
                 // A subtree merge can have an upstream parent whose root
                 // also contains a directory with the workspace prefix.
-                if let Some(first) = first.filter(|first| *first != parent)
-                    && (self.is_ancestor(parent, upstream)?
+                if let Some(first) = first.filter(|first| *first != parent) {
+                    if self.is_ancestor(parent, upstream)?
                         || self
-                            .is_publication_parent(&commit, first, parent, directory, upstream)?)
-                {
-                    continue;
+                            .is_publication_parent(&commit, first, parent, directory, upstream)?
+                    {
+                        continue;
+                    }
                 }
                 pending.push(parent.to_owned());
                 continued = true;
@@ -669,10 +672,10 @@ impl Git {
                 ],
                 "could not verify the subtree import tree",
             )?;
-            if let Some((imported, source)) = trees.split_once('\n')
-                && imported == source
-            {
-                imports.insert(commit.to_owned(), second.to_owned());
+            if let Some((imported, source)) = trees.split_once('\n') {
+                if imported == source {
+                    imports.insert(commit.to_owned(), second.to_owned());
+                }
             }
         }
         ensure!(
@@ -795,11 +798,12 @@ impl Git {
                 return Ok(Some(commit.to_owned()));
             }
             let parents: Vec<&str> = parents.split_whitespace().collect();
-            if let [first, second] = parents.as_slice()
-                && self.is_ancestor(second, upstream)?
-                && self.is_publication_parent(commit, first, second, directory, upstream)?
-            {
-                return Ok(Some(commit.to_owned()));
+            if let [first, second] = parents.as_slice() {
+                if self.is_ancestor(second, upstream)?
+                    && self.is_publication_parent(commit, first, second, directory, upstream)?
+                {
+                    return Ok(Some(commit.to_owned()));
+                }
             }
         }
         Ok(None)

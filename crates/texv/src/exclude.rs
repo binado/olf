@@ -49,18 +49,18 @@ pub fn replace_block(existing: &str, lines: &[&str]) -> String {
     block.push_str(BLOCK_END);
     block.push('\n');
 
-    if let Some(start) = existing.find(BLOCK_START)
-        && let Some(end_rel) = existing[start..].find(BLOCK_END)
-    {
-        let end = start + end_rel + BLOCK_END.len();
-        let rest = existing[end..]
-            .strip_prefix('\n')
-            .unwrap_or(&existing[end..]);
-        let mut updated = String::with_capacity(start + block.len() + rest.len());
-        updated.push_str(&existing[..start]);
-        updated.push_str(&block);
-        updated.push_str(rest);
-        return updated;
+    if let Some(start) = existing.find(BLOCK_START) {
+        if let Some(end_rel) = existing[start..].find(BLOCK_END) {
+            let end = start + end_rel + BLOCK_END.len();
+            let rest = existing[end..]
+                .strip_prefix('\n')
+                .unwrap_or(&existing[end..]);
+            let mut updated = String::with_capacity(start + block.len() + rest.len());
+            updated.push_str(&existing[..start]);
+            updated.push_str(&block);
+            updated.push_str(rest);
+            return updated;
+        }
     }
 
     let mut updated = String::with_capacity(existing.len() + block.len() + 1);
