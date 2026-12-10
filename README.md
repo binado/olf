@@ -17,7 +17,7 @@ python -m pip install texv
 texv --version
 ```
 
-To build from source, use Rust 1.85 or newer.
+To build from source, use Rust 1.88 or newer.
 
 ```sh
 cargo install --path crates/texv --locked

@@ -646,14 +646,12 @@ fn resolve_remove_key(
     input: &Path,
     lockfile: &Lockfile,
 ) -> Result<String> {
-    if !input.is_absolute() {
-        if let Ok(normalized) = normalize_lexical(input) {
-            if let Ok(direct) = path_to_posix(&normalized) {
-                if lockfile.artifact.iter().any(|entry| entry.path == direct) {
-                    return Ok(direct);
-                }
-            }
-        }
+    if !input.is_absolute()
+        && let Ok(normalized) = normalize_lexical(input)
+        && let Ok(direct) = path_to_posix(&normalized)
+        && lockfile.artifact.iter().any(|entry| entry.path == direct)
+    {
+        return Ok(direct);
     }
     let canon_root = canonical_root(root)?;
     let canon_cwd = canonical_cwd(cwd)?;
