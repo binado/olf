@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/texv"]
+members = ["crates/texv", "crates/texv-artifact"]
 resolver = "3"
 
 [workspace.package]

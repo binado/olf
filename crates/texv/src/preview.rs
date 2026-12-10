@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
-use crate::artifact::ArtifactSummary;
+use texv_artifact::ArtifactSummary;
+
+use crate::artifact::counts_line;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct FileChange {
@@ -173,7 +175,7 @@ impl Preview {
             &format!("refusal: {}", self.refusal.as_deref().unwrap_or("none")),
         );
         if let Some(artifacts) = &self.artifacts {
-            push_line(text, &format!("artifacts: {}", artifacts.counts_line()));
+            push_line(text, &format!("artifacts: {}", counts_line(artifacts)));
             for issue in &artifacts.issues {
                 push_line(text, &format!("  {}\t{}", issue.status, issue.path));
             }

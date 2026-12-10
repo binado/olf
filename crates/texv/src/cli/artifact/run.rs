@@ -1,18 +1,9 @@
-use super::{resolve_unique_sources, stamp_artifacts};
-use crate::{
-    artifact::{
-        Lockfile, RerecordAction, check_rerecord_guard, load_lockfile, resolve_artifact_path,
-        save_lockfile, upsert_entries, validate_proposed_dependencies,
-    },
-    git::Git,
-    shell::shell_word,
-};
-use anyhow::{Context, Result, ensure};
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, ensure};
+use texv_artifact::{ArtifactStore, RecordOptions};
+
+use crate::artifact::{RerecordAction, rerecord_error};
 
 #[derive(clap::Args)]
 pub(super) struct Run {
@@ -48,7 +39,7 @@ impl Run {
 
     pub(super) fn run(
         &self,
-        git: &Git,
+        store: &ArtifactStore<'_>,
         cwd: &Path,
         project: Option<&str>,
         prefix: &str,
@@ -65,63 +56,25 @@ impl Run {
         if let Some(text) = note {
             ensure!(!text.trim().is_empty(), "--note must not be empty");
         }
-        let mut resolved_outs = Vec::with_capacity(outs.len());
-        let mut seen_outs = HashSet::new();
-        for out in outs {
-            let (rel, full) = resolve_artifact_path(git.root(), cwd, prefix, out, false)?;
-            if seen_outs.insert(rel.clone()) {
-                resolved_outs.push((rel, full));
-            }
-        }
-        let resolved_sources = resolve_unique_sources(git.root(), cwd, sources)?;
-        let mut lockfile = load_lockfile(git.root(), prefix)?.unwrap_or_else(Lockfile::empty);
-        let out_keys: Vec<String> = resolved_outs.iter().map(|(rel, _)| rel.clone()).collect();
-        let source_keys: Vec<String> = resolved_sources
-            .iter()
-            .map(|(rel, _)| rel.clone())
-            .collect();
-        check_rerecord_guard(
-            Some(&lockfile),
-            &out_keys,
-            !resolved_sources.is_empty(),
-            force,
-            project,
-            prefix,
-            &RerecordAction::Run { note, cmd: command },
-        )?;
-        validate_proposed_dependencies(prefix, &lockfile, &out_keys, &source_keys)?;
-
-        let (program, args) = command.split_first().context("command must not be empty")?;
-        let status = Command::new(program)
-            .args(args)
-            .current_dir(cwd)
-            .status()
-            .with_context(|| format!("could not run '{program}'"))?;
-        ensure!(status.success(), "command '{program}' failed ({status})");
-
-        let mut verified_outs = Vec::with_capacity(outs.len());
-        let mut seen_verified = HashSet::new();
-        for out in outs {
-            let (rel, full) = resolve_artifact_path(git.root(), cwd, prefix, out, true)?;
-            if seen_verified.insert(rel.clone()) {
-                verified_outs.push((rel, full));
-            }
-        }
-        let formatted_cmd = command
-            .iter()
-            .map(|part| shell_word(part))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let entries = stamp_artifacts(
-            git,
-            prefix,
-            &verified_outs,
-            &resolved_sources,
-            Some(&formatted_cmd),
-            note,
-        )?;
-        upsert_entries(&mut lockfile, entries);
-        save_lockfile(git.root(), prefix, &lockfile)?;
+        let out_keys = store
+            .run(
+                cwd,
+                outs,
+                RecordOptions {
+                    sources,
+                    note,
+                    drop_existing_sources: force,
+                },
+                command,
+            )
+            .map_err(|error| {
+                rerecord_error(
+                    error,
+                    project,
+                    prefix,
+                    &RerecordAction::Run { note, cmd: command },
+                )
+            })?;
         for key in out_keys {
             println!("recorded {prefix}/{key}");
         }
