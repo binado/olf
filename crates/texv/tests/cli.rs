@@ -3193,3 +3193,93 @@ fn artifact_provenance_dag_propagates_staleness_and_rejects_cycles() {
     assert!(stderr(&run_cycle).contains("provenance dependency cycle detected"));
     assert!(!marker.exists());
 }
+
+#[test]
+fn artifact_migrate_converts_legacy_lockfiles_that_other_commands_refuse() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path();
+    git(workspace, &["init", "-b", "main"]);
+    fs::create_dir_all(workspace.join("paper/figures")).unwrap();
+    fs::create_dir_all(workspace.join("scripts")).unwrap();
+    commit(workspace, "scripts/plot.py", "print(1)");
+    commit(workspace, "paper/figures/loss.pdf", "pdf-v1");
+    success(&texv(
+        workspace,
+        &[
+            "artifact",
+            "record",
+            "paper/figures/loss.pdf",
+            "--source",
+            "scripts/plot.py",
+        ],
+    ));
+    let current = fs::read_to_string(workspace.join("paper/texv.lock")).unwrap();
+    let digest = |key: &str| {
+        let start = current.find(key).unwrap() + key.len();
+        current[start..start + 64].to_owned()
+    };
+    let legacy = format!(
+        "\
+# Managed by texv; do not edit by hand.
+version = 1
+
+[[artifact]]
+path = \"figures/loss.pdf\"
+sha256 = \"{}\"
+git_rev = \"{}\"
+dirty = false
+generated_at = \"2026-12-09T14:30:00Z\"
+
+[[artifact.sources]]
+path = \"scripts/plot.py\"
+sha256 = \"{}\"
+",
+        digest("digest = \"sha256:"),
+        git(workspace, &["rev-parse", "HEAD"]),
+        digest("\"scripts/plot.py\" = \"sha256:"),
+    );
+    fs::write(workspace.join("paper/texv.lock"), &legacy).unwrap();
+
+    for args in [
+        &["artifact", "check"][..],
+        &["artifact", "remove", "--prune"][..],
+        &["artifact", "record", "paper/figures/loss.pdf", "--force"][..],
+    ] {
+        let refused = texv(workspace, args);
+        assert!(!refused.status.success(), "{args:?}");
+        assert!(
+            stderr(&refused).contains(
+                "paper/texv.lock uses the lockfile format of texv 0.4 and earlier; run `texv artifact migrate` to convert it"
+            ),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(workspace.join("paper/texv.lock")).unwrap(),
+        legacy
+    );
+
+    let migrated = texv(workspace, &["artifact", "migrate"]);
+    success(&migrated);
+    assert_eq!(stdout(&migrated), "migrated paper/texv.lock (1 artifact)\n");
+    let lock = fs::read_to_string(workspace.join("paper/texv.lock")).unwrap();
+    assert!(
+        lock.contains("[outputs.\"paper/figures/loss.pdf\"]\n"),
+        "{lock}"
+    );
+    assert!(
+        lock.contains("generated_at = \"2026-12-09T14:30:00Z\"\n"),
+        "{lock}"
+    );
+    let check = texv(workspace, &["artifact", "check", "--strict"]);
+    success(&check);
+    assert!(stdout(&check).contains("fresh\tfigures/loss.pdf"));
+
+    let again = texv(workspace, &["artifact", "migrate"]);
+    success(&again);
+    assert_eq!(
+        stdout(&again),
+        "paper/texv.lock already uses the current format\n"
+    );
+}
