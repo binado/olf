@@ -1,9 +1,7 @@
-use crate::{
-    artifact::{load_lockfile, lockfile_repo_path, resolve_remove_key, save_lockfile},
-    git::Git,
-};
-use anyhow::{Result, bail, ensure};
 use std::path::{Path, PathBuf};
+
+use anyhow::{Result, ensure};
+use texv_artifact::ArtifactStore;
 
 #[derive(clap::Args)]
 pub(super) struct Remove {
@@ -25,46 +23,19 @@ impl Remove {
         self.prefix.as_deref()
     }
 
-    pub(super) fn run(&self, git: &Git, cwd: &Path, prefix: &str) -> Result<()> {
+    pub(super) fn run(&self, store: &ArtifactStore<'_>, cwd: &Path, prefix: &str) -> Result<()> {
         let Self { paths, prune, .. } = self;
         let prune = *prune;
         ensure!(
             !paths.is_empty() || prune,
             "pass at least one artifact path or --prune"
         );
-        let Some(mut lockfile) = load_lockfile(git.root(), prefix)? else {
-            if paths.is_empty() && prune {
-                println!("no artifacts recorded in {}", lockfile_repo_path(prefix));
-                return Ok(());
+        if let Some(keys) = store.remove(cwd, paths, prune)? {
+            for key in keys {
+                println!("removed {prefix}/{key}");
             }
-            bail!("no lockfile found at {}", lockfile_repo_path(prefix));
-        };
-        let mut removed = Vec::new();
-        for path in paths {
-            let key = resolve_remove_key(git.root(), cwd, prefix, path, &lockfile)?;
-            let before = lockfile.artifact.len();
-            lockfile.artifact.retain(|entry| entry.path != key);
-            ensure!(
-                lockfile.artifact.len() < before,
-                "artifact '{key}' is not recorded in {}",
-                lockfile_repo_path(prefix)
-            );
-            removed.push(key);
-        }
-        if prune {
-            let mut pruned = Vec::new();
-            lockfile.artifact.retain(|entry| {
-                let exists = git.root().join(prefix).join(&entry.path).is_file();
-                if !exists {
-                    pruned.push(entry.path.clone());
-                }
-                exists
-            });
-            removed.extend(pruned);
-        }
-        save_lockfile(git.root(), prefix, &lockfile)?;
-        for key in removed {
-            println!("removed {prefix}/{key}");
+        } else {
+            println!("no artifacts recorded in {}", store.lockfile_path());
         }
         Ok(())
     }

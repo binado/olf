@@ -511,11 +511,22 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
- "dagr",
  "dotenvy",
- "jiff",
  "serde",
  "serde_json",
+ "tempfile",
+ "texv-artifact",
+ "toml_edit",
+]
+
+[[package]]
+name = "texv-artifact"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dagr",
+ "jiff",
+ "serde",
  "sha2",
  "tempfile",
  "toml_edit",

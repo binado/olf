@@ -1,7 +1,8 @@
+use texv_artifact::ArtifactStore;
+
 use crate::{
-    artifact::{ArtifactReport, check_artifacts, lockfile_repo_path},
+    artifact::{issue_summary, report_json, report_text},
     error::ExitError,
-    git::Git,
 };
 
 #[derive(clap::Args)]
@@ -24,32 +25,27 @@ impl Check {
         self.prefix.as_deref()
     }
 
-    pub(super) fn run(&self, git: &Git, prefix: &str) -> Result<(), ExitError> {
+    pub(super) fn run(&self, store: &ArtifactStore<'_>) -> Result<(), ExitError> {
         let Self { json, strict, .. } = *self;
-        let report = check_artifacts(git.root(), prefix)?;
-        match report {
-            None => {
-                if json {
-                    println!("{}", ArtifactReport::empty(prefix).to_json()?);
-                } else {
-                    println!("no artifacts recorded in {}", lockfile_repo_path(prefix));
-                }
-                Ok(())
+        let Some(report) = store.check()? else {
+            if json {
+                println!("{}", report_json(&store.empty_report())?);
+            } else {
+                println!("no artifacts recorded in {}", store.lockfile_path());
             }
-            Some(report) => {
-                if json {
-                    println!("{}", report.to_json()?);
-                } else {
-                    println!("{}", report.to_text());
-                }
-                if strict && report.has_issues() {
-                    return Err(ExitError::new(
-                        1,
-                        format!("artifact check failed ({})", report.issue_summary()),
-                    ));
-                }
-                Ok(())
-            }
+            return Ok(());
+        };
+        if json {
+            println!("{}", report_json(&report)?);
+        } else {
+            println!("{}", report_text(&report));
         }
+        if strict && report.has_issues() {
+            return Err(ExitError::new(
+                1,
+                format!("artifact check failed ({})", issue_summary(&report)),
+            ));
+        }
+        Ok(())
     }
 }
