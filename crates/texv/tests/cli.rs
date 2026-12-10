@@ -3244,6 +3244,15 @@ sha256 = \"{}\"
         &["artifact", "check"][..],
         &["artifact", "remove", "--prune"][..],
         &["artifact", "record", "paper/figures/loss.pdf", "--force"][..],
+        &[
+            "artifact",
+            "run",
+            "--out",
+            "paper/figures/loss.pdf",
+            "--",
+            "touch",
+            "run_marker",
+        ][..],
     ] {
         let refused = texv(workspace, args);
         assert!(!refused.status.success(), "{args:?}");
@@ -3255,6 +3264,7 @@ sha256 = \"{}\"
             stderr(&refused)
         );
     }
+    assert!(!workspace.join("run_marker").exists());
     assert_eq!(
         fs::read_to_string(workspace.join("paper/texv.lock")).unwrap(),
         legacy

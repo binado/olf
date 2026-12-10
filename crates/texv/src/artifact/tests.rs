@@ -452,11 +452,78 @@ git_rev = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"
 dirty = false
 ",
     );
-    let error = repo.artifacts().check().unwrap_err();
+    let before = repo.read("paper/texv.lock");
+    let artifacts = repo.artifacts();
+    let error = artifacts.check().unwrap_err();
     assert!(
         error.to_string().contains("outside subtree 'paper'"),
         "{error}"
     );
+
+    // Recording, with or without a command, and migrating refuse it too.
+    repo.commit("paper/b.pdf", "pdf");
+    let error = repo.record("paper/b.pdf", &[]).unwrap_err();
+    assert!(
+        error.to_string().contains("outside subtree 'paper'"),
+        "{error}"
+    );
+    let marker = repo.root().join("marker");
+    let error = artifacts
+        .run(
+            repo.root(),
+            &[PathBuf::from("paper/b.pdf")],
+            RecordOptions::default(),
+            &["touch".to_owned(), marker.to_str().unwrap().to_owned()],
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("outside subtree 'paper'"),
+        "{error}"
+    );
+    assert!(!marker.exists());
+    let error = artifacts.migrate().unwrap_err();
+    assert!(
+        error.to_string().contains("outside subtree 'paper'"),
+        "{error}"
+    );
+    assert_eq!(repo.read("paper/texv.lock"), before);
+}
+
+#[test]
+fn run_refuses_to_drop_sources_or_list_itself_before_running() {
+    let repo = Repo::new();
+    repo.commit("scripts/plot.py", "print(1)");
+    let marker = repo.root().join("marker");
+    let run = |sources: &[PathBuf]| {
+        repo.artifacts().run(
+            repo.root(),
+            &[PathBuf::from("paper/fig.pdf")],
+            RecordOptions {
+                sources,
+                ..RecordOptions::default()
+            },
+            &["touch".to_owned(), marker.to_str().unwrap().to_owned()],
+        )
+    };
+
+    // Without a lockfile, an output that is its own source is refused.
+    repo.commit("paper/fig.pdf", "pdf");
+    let error = run(&[PathBuf::from("paper/fig.pdf")]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "artifact 'paper/fig.pdf' cannot list itself as a source"
+    );
+    assert!(!marker.exists());
+    assert!(!repo.root().join("paper/texv.lock").exists());
+
+    repo.record("paper/fig.pdf", &["scripts/plot.py"]).unwrap();
+    let before = repo.read("paper/texv.lock");
+    let error = run(&[]).unwrap_err();
+    let existing = error.downcast::<ExistingSources>().unwrap();
+    assert_eq!(existing.path, "fig.pdf");
+    assert_eq!(existing.sources, ["scripts/plot.py"]);
+    assert!(!marker.exists());
+    assert_eq!(repo.read("paper/texv.lock"), before);
 }
 
 const OID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -527,6 +594,31 @@ fn legacy_lockfiles_are_refused_and_never_rewritten() {
         message
     );
     assert_eq!(repo.read("paper/texv.lock"), legacy_lockfile());
+}
+
+#[test]
+fn other_format_problems_are_not_mistaken_for_the_legacy_format() {
+    let repo = Repo::new();
+    let artifacts = repo.artifacts();
+    for contents in [
+        "version = 1\n\n[other]\nkey = 1\n",
+        "version = 2\n\n[[artifact]]\npath = \"a.pdf\"\n",
+        "[[artifact]]\npath = \"a.pdf\"\n",
+    ] {
+        repo.write("paper/texv.lock", contents);
+        for error in [
+            artifacts.check().unwrap_err(),
+            artifacts.migrate().unwrap_err(),
+        ] {
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("is not a selo lockfile of format version 1"),
+                "{message}"
+            );
+            assert!(!message.contains("texv artifact migrate"), "{message}");
+        }
+        assert_eq!(repo.read("paper/texv.lock"), contents);
+    }
 }
 
 #[test]
