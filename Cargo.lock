@@ -408,9 +408,9 @@ dependencies = [
 
 [[package]]
 name = "selo"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "748dda5dc6308dc56c4bfdfbb6c7c2b1575b5c34a6ba693198fc361aecde33cb"
+checksum = "6bf7fb6acb66f178941792cfa2927d8088534811fb78a6b823f844c238faa85b"
 dependencies = [
  "dagr",
  "jiff",

@@ -4,14 +4,16 @@
 //! relative to the subtree, a bare `sha256`, texv's metadata inline, and
 //! sources as an array of `{ path, sha256 }` tables.
 
-use std::{collections::BTreeMap, fs};
+use std::{
+    collections::{BTreeMap, btree_map},
+    fs,
+};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use selo::{Digest, RelPath, Store};
+use selo::{Digest, Entry, FormatProblem, Lockfile, LockfileError, RelPath, Timestamp};
 use serde::Deserialize;
-use toml_edit::{DocumentMut, Item, Table};
 
-use super::{Artifacts, GitRev, LOCKFILE_HEADER, LOCKFILE_NAME, TexvMeta};
+use super::{Artifacts, GitRev, TexvMeta};
 
 const LEGACY_VERSION: u32 = 1;
 
@@ -30,7 +32,7 @@ struct LegacyEntry {
     sha256: String,
     git_rev: String,
     dirty: bool,
-    generated_at: String,
+    generated_at: Timestamp,
     command: Option<String>,
     note: Option<String>,
     #[serde(default)]
@@ -44,10 +46,12 @@ struct LegacySource {
     sha256: String,
 }
 
-/// Whether `raw` is a lockfile in the legacy format.
-pub(super) fn is_legacy(raw: &str) -> bool {
-    raw.parse::<DocumentMut>()
-        .is_ok_and(|document| document.contains_key("artifact"))
+/// Whether selo refused the lockfile because it is in the legacy format.
+pub(super) fn is_legacy(error: &LockfileError) -> bool {
+    matches!(
+        error,
+        LockfileError::Format { problem: FormatProblem::UnknownKey(key), .. } if key == "artifact"
+    )
 }
 
 /// The outcome of `texv artifact migrate`.
@@ -59,36 +63,26 @@ pub(crate) enum Migration {
 }
 
 impl Artifacts {
-    /// Convert a legacy lockfile to the current format in place. The new
-    /// file is validated before it replaces the old one.
+    /// Convert a legacy lockfile to the current format in place. selo
+    /// validates the new lockfile and writes it atomically.
     pub(crate) fn migrate(&self) -> Result<Migration> {
-        let Some(raw) = self.read_raw()? else {
-            return Ok(Migration::NoLockfile);
-        };
-        if !is_legacy(&raw) {
-            self.load()?;
-            return Ok(Migration::AlreadyCurrent);
+        match self.store.load() {
+            Ok(None) => return Ok(Migration::NoLockfile),
+            Ok(Some(lockfile)) => {
+                self.ensure_in_subtree(&lockfile)?;
+                return Ok(Migration::AlreadyCurrent);
+            }
+            Err(error) if is_legacy(&error) => {}
+            Err(error) => return Err(error.into()),
         }
         let invalid = || format!("invalid legacy lockfile {}", self.lockfile());
+        let path = self.lockfile().to_path(&self.root);
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("could not read {}", path.display()))?;
         let legacy: LegacyLockfile = toml_edit::de::from_str(&raw).with_context(invalid)?;
         let artifacts = legacy.artifact.len();
-        let contents = convert(&self.prefix, self.lockfile(), legacy).with_context(invalid)?;
-
-        let staging = RelPath::new(format!("{}/.{LOCKFILE_NAME}.migrate", self.prefix))?;
-        let staging_path = staging.to_path(&self.root);
-        let result = fs::write(&staging_path, contents)
-            .with_context(|| format!("could not write {}", staging_path.display()))
-            .and_then(|()| {
-                Store::<TexvMeta>::new(&self.root, staging)
-                    .load()
-                    .with_context(invalid)?;
-                fs::rename(&staging_path, self.lockfile_path())
-                    .with_context(|| format!("could not replace {}", self.lockfile()))
-            });
-        if result.is_err() {
-            let _ = fs::remove_file(&staging_path);
-        }
-        result?;
+        let lockfile = convert(&self.prefix, legacy).with_context(invalid)?;
+        self.store.save(&lockfile).with_context(invalid)?;
         Ok(Migration::Migrated { artifacts })
     }
 }
@@ -99,74 +93,41 @@ fn digest(hex: &str) -> Result<Digest> {
         .map_err(|error| anyhow!("invalid sha256 '{hex}': {error}"))
 }
 
-/// Write `legacy` in the current format, with output paths made
-/// repository-relative.
-fn convert(prefix: &RelPath, lockfile: &RelPath, legacy: LegacyLockfile) -> Result<String> {
+/// Convert `legacy`, with output paths made repository-relative.
+fn convert(prefix: &RelPath, legacy: LegacyLockfile) -> Result<Lockfile<TexvMeta>> {
     ensure!(
         legacy.version == LEGACY_VERSION,
         "unsupported lockfile version {}; expected {LEGACY_VERSION}",
         legacy.version
     );
     let mut entries = BTreeMap::new();
-    for entry in legacy.artifact {
-        let output = RelPath::new(format!("{prefix}/{}", entry.path))
-            .with_context(|| format!("invalid artifact path '{}'", entry.path))?;
-        ensure!(&output != lockfile, "artifact path cannot be '{lockfile}'");
-        let mut table = Table::new();
-        table.insert(
-            "digest",
-            toml_edit::value(
-                digest(&entry.sha256)
-                    .with_context(|| format!("artifact '{}'", entry.path))?
-                    .to_string(),
-            ),
-        );
-        table.insert("generated_at", toml_edit::value(entry.generated_at));
-
-        let mut sources = BTreeMap::new();
-        for source in entry.sources {
+    for legacy_entry in legacy.artifact {
+        let local = RelPath::new(legacy_entry.path.as_str())
+            .with_context(|| format!("invalid artifact path '{}'", legacy_entry.path))?;
+        let meta = TexvMeta {
+            git_rev: GitRev::try_from(legacy_entry.git_rev).map_err(|error| anyhow!(error))?,
+            dirty: legacy_entry.dirty,
+            command: legacy_entry.command,
+            note: legacy_entry.note,
+        };
+        let output_digest =
+            digest(&legacy_entry.sha256).with_context(|| format!("artifact '{local}'"))?;
+        let mut entry = Entry::new(output_digest, legacy_entry.generated_at, meta);
+        for source in legacy_entry.sources {
             let path = RelPath::new(source.path)?;
-            ensure!(&path != lockfile, "source path cannot be '{lockfile}'");
-            let digest = digest(&source.sha256).with_context(|| format!("source '{path}'"))?;
+            let source_digest =
+                digest(&source.sha256).with_context(|| format!("source '{path}'"))?;
             ensure!(
-                sources.insert(path.clone(), digest).is_none(),
-                "artifact '{}' has duplicate source '{path}'",
-                entry.path
+                entry.sources.insert(path.clone(), source_digest).is_none(),
+                "artifact '{local}' has duplicate source '{path}'"
             );
         }
-        if !sources.is_empty() {
-            let mut table_sources = Table::new();
-            for (path, digest) in sources {
-                table_sources.insert(path.as_str(), toml_edit::value(digest.to_string()));
+        match entries.entry(prefix.join(&local)) {
+            btree_map::Entry::Vacant(slot) => {
+                slot.insert(entry);
             }
-            table.insert("sources", Item::Table(table_sources));
+            btree_map::Entry::Occupied(_) => anyhow::bail!("duplicate artifact entry '{local}'"),
         }
-
-        let meta = TexvMeta {
-            git_rev: GitRev::try_from(entry.git_rev).map_err(|error| anyhow!(error))?,
-            dirty: entry.dirty,
-            command: entry.command,
-            note: entry.note,
-        };
-        let meta = toml_edit::ser::to_document(&meta).context("could not write metadata")?;
-        table.insert("meta", Item::Table(meta.as_table().clone()));
-
-        ensure!(
-            entries.insert(output, table).is_none(),
-            "duplicate artifact entry '{}'",
-            entry.path
-        );
     }
-
-    let mut document = DocumentMut::new();
-    document.insert("version", toml_edit::value(i64::from(selo::FORMAT_VERSION)));
-    if !entries.is_empty() {
-        let mut outputs = Table::new();
-        outputs.set_implicit(true);
-        for (output, table) in entries {
-            outputs.insert(output.as_str(), Item::Table(table));
-        }
-        document.insert("outputs", Item::Table(outputs));
-    }
-    Ok(format!("# {LOCKFILE_HEADER}\n{document}"))
+    Ok(Lockfile::from_entries(entries)?)
 }

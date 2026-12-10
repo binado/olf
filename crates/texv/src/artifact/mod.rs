@@ -12,15 +12,14 @@ mod report;
 mod tests;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
-    fmt, fs,
-    io::ErrorKind,
+    collections::HashSet,
+    fmt,
     path::{Path, PathBuf},
     process::Command,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use selo::{Lockfile, Meta, Record, RelPath, Store};
+use selo::{Lockfile, Meta, Record, RecordError, RelPath, Store};
 use serde::{Deserialize, Serialize};
 
 use crate::shell::shell_word;
@@ -121,7 +120,7 @@ impl Artifacts {
     pub(crate) fn new(root: &Path, prefix: &str) -> Result<Self> {
         let prefix =
             RelPath::new(prefix).with_context(|| format!("invalid subtree path '{prefix}'"))?;
-        let lockfile = RelPath::new(format!("{prefix}/{LOCKFILE_NAME}"))?;
+        let lockfile = prefix.join(&RelPath::new(LOCKFILE_NAME)?);
         Ok(Self {
             root: root.to_path_buf(),
             prefix,
@@ -134,52 +133,41 @@ impl Artifacts {
         self.store.lockfile()
     }
 
-    fn lockfile_path(&self) -> PathBuf {
-        self.lockfile().to_path(&self.root)
-    }
-
-    fn read_raw(&self) -> Result<Option<String>> {
-        let path = self.lockfile_path();
-        match fs::read_to_string(&path) {
-            Ok(raw) => Ok(Some(raw)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("could not read {}", path.display())),
-        }
-    }
-
     /// Read and validate the lockfile, if present. A lockfile in the legacy
     /// format is an error that points at `texv artifact migrate`.
     fn load(&self) -> Result<Option<Lockfile<TexvMeta>>> {
-        let Some(raw) = self.read_raw()? else {
-            return Ok(None);
+        let lockfile = match self.store.load() {
+            Ok(Some(lockfile)) => lockfile,
+            Ok(None) => return Ok(None),
+            Err(error) if legacy::is_legacy(&error) => bail!(
+                "{} uses the lockfile format of texv 0.4 and earlier; run `texv artifact migrate` to convert it",
+                self.lockfile()
+            ),
+            Err(error) => return Err(error.into()),
         };
-        ensure!(
-            !legacy::is_legacy(&raw),
-            "{} uses the lockfile format of texv 0.4 and earlier; run `texv artifact migrate` to convert it",
-            self.lockfile()
-        );
-        let Some(lockfile) = self.store.load()? else {
-            return Ok(None);
-        };
+        self.ensure_in_subtree(&lockfile)?;
+        Ok(Some(lockfile))
+    }
+
+    /// Refuse a lockfile with an output outside the subtree.
+    fn ensure_in_subtree(&self, lockfile: &Lockfile<TexvMeta>) -> Result<()> {
         for output in lockfile.entries().keys() {
             ensure!(
-                ArtifactPath::new(&self.prefix, output.clone()).is_some(),
+                output.strip_prefix(&self.prefix).is_some(),
                 "invalid {}: artifact '{output}' is outside subtree '{}'",
                 self.lockfile(),
                 self.prefix
             );
         }
-        Ok(Some(lockfile))
+        Ok(())
     }
 
     /// Check the artifacts and their sources. Returns `None` without a lockfile.
     pub(crate) fn check(&self) -> Result<Option<Report>> {
-        if self.load()?.is_none() {
-            return Ok(None);
-        }
-        let Some(report) = self.store.check(|_| None)? else {
+        let Some(lockfile) = self.load()? else {
             return Ok(None);
         };
+        let report = self.store.check_lockfile(lockfile, |_| None)?;
         Ok(Some(Report::new(&self.prefix, self.lockfile(), report)))
     }
 
@@ -205,7 +193,7 @@ impl Artifacts {
         let outputs = resolver.outputs(outputs, true)?;
         let sources = resolver.sources(options.sources)?;
         self.validate_recording(&outputs, &sources, options)?;
-        self.stamp(&outputs, &sources, command, options.note)?;
+        self.stamp(&outputs, &sources, command, options)?;
         Ok(outputs)
     }
 
@@ -237,40 +225,71 @@ impl Artifacts {
             .map(|part| shell_word(part))
             .collect::<Vec<_>>()
             .join(" ");
-        self.stamp(&outputs, &sources, Some(&formatted), options.note)?;
+        self.stamp(&outputs, &sources, Some(&formatted), options)?;
         Ok(outputs)
     }
 
+    /// Refuse a recording that would make the provenance graph cyclic or
+    /// silently drop recorded sources, before any output is written. Loading
+    /// the lockfile also checks that every recorded output is inside the
+    /// subtree.
     fn validate_recording(
         &self,
         outputs: &[ArtifactPath],
         sources: &[RelPath],
         options: RecordOptions<'_>,
     ) -> Result<()> {
-        let Some(lockfile) = self.load()? else {
-            return ensure_acyclic(&BTreeMap::new(), outputs, sources);
-        };
-        // selo replaces an entry whole, so refuse to drop its sources silently.
+        let record = Self::prepare(Record::new(()), outputs, sources, options);
+        self.load()?
+            .unwrap_or_default()
+            .check_record(&record)
+            .map_err(|error| self.record_error(error))
+    }
+
+    /// Fill in a record's paths. Without sources, existing ones are kept
+    /// unless the caller allows dropping them.
+    fn prepare<M>(
+        mut record: Record<M>,
+        outputs: &[ArtifactPath],
+        sources: &[RelPath],
+        options: RecordOptions<'_>,
+    ) -> Record<M> {
+        record.outputs = outputs.iter().map(|output| output.repo().clone()).collect();
+        record.sources = sources.to_vec();
         if sources.is_empty() && !options.drop_existing_sources {
-            for output in outputs {
-                let Some(entry) = lockfile.get(output.repo().as_str()) else {
-                    continue;
-                };
-                if !entry.sources.is_empty() {
-                    return Err(ExistingSources {
-                        path: output.local().to_owned(),
-                        sources: entry.sources.keys().map(ToString::to_string).collect(),
-                    }
-                    .into());
-                }
-            }
+            record.protect_sources()
+        } else {
+            record
         }
-        let existing = lockfile
-            .entries()
-            .iter()
-            .map(|(output, entry)| (output, entry.sources.keys().collect()))
-            .collect();
-        ensure_acyclic(&existing, outputs, sources)
+    }
+
+    fn record_error(&self, error: RecordError) -> anyhow::Error {
+        match error {
+            RecordError::Cycle(cycle) => match cycle.cycle() {
+                [only, _] => anyhow!("artifact '{only}' cannot list itself as a source"),
+                paths => anyhow!(
+                    "provenance dependency cycle detected: {}",
+                    paths
+                        .iter()
+                        .map(RelPath::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" -> ")
+                ),
+            },
+            RecordError::DropsSources { output, dropped } => ExistingSources {
+                path: output
+                    .strip_prefix(&self.prefix)
+                    .map_or_else(|| output.to_string(), String::from),
+                sources: dropped.into_iter().map(String::from).collect(),
+            }
+            .into(),
+            RecordError::Lockfile(error) if legacy::is_legacy(&error) => anyhow!(
+                "{} uses the lockfile format of texv 0.4 and earlier; run `texv artifact migrate` to convert it",
+                self.lockfile()
+            ),
+            error => anyhow::Error::new(error)
+                .context(format!("could not record artifacts in {}", self.lockfile())),
+        }
     }
 
     fn stamp(
@@ -278,7 +297,7 @@ impl Artifacts {
         outputs: &[ArtifactPath],
         sources: &[RelPath],
         command: Option<&str>,
-        note: Option<&str>,
+        options: RecordOptions<'_>,
     ) -> Result<()> {
         let git_rev =
             GitRev::try_from(git::head_oid(&self.root)?).map_err(|error| anyhow!(error))?;
@@ -290,17 +309,16 @@ impl Artifacts {
         let source_set: HashSet<&str> = sources.iter().map(RelPath::as_str).collect();
         let dirty = git::workspace_dirty(&self.root, &excluded, &source_set)?;
 
-        let mut record = Record::new(TexvMeta {
+        let record = Record::new(TexvMeta {
             git_rev,
             dirty,
             command: command.map(str::to_owned),
-            note: note.map(str::to_owned),
+            note: options.note.map(str::to_owned),
         });
-        record.outputs = outputs.iter().map(|output| output.repo().clone()).collect();
-        record.sources = sources.to_vec();
+        let record = Self::prepare(record, outputs, sources, options);
         self.store
             .record(record)
-            .with_context(|| format!("could not record artifacts in {}", self.lockfile()))
+            .map_err(|error| self.record_error(error))
     }
 
     /// Remove entries and optionally prune those whose files are missing.
@@ -343,82 +361,6 @@ impl Artifacts {
                 .collect(),
         ))
     }
-}
-
-/// Refuse a recording whose sources would make the provenance graph cyclic.
-/// `existing` maps recorded outputs to their sources; entries for `outputs`
-/// are replaced.
-fn ensure_acyclic(
-    existing: &BTreeMap<&RelPath, Vec<&RelPath>>,
-    outputs: &[ArtifactPath],
-    sources: &[RelPath],
-) -> Result<()> {
-    let replaced: BTreeSet<&RelPath> = outputs.iter().map(ArtifactPath::repo).collect();
-    let mut children: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (output, output_sources) in existing {
-        if replaced.contains(output) {
-            continue;
-        }
-        for source in output_sources {
-            children
-                .entry(source.as_str())
-                .or_default()
-                .push(output.as_str());
-        }
-    }
-    for output in outputs {
-        for source in sources {
-            ensure!(
-                source != output.repo(),
-                "artifact '{source}' cannot list itself as a source"
-            );
-            children
-                .entry(source.as_str())
-                .or_default()
-                .push(output.repo().as_str());
-        }
-    }
-    match find_cycle(&children) {
-        Some(cycle) => bail!(
-            "provenance dependency cycle detected: {}",
-            cycle.join(" -> ")
-        ),
-        None => Ok(()),
-    }
-}
-
-/// A cycle in data-flow order, starting and ending with the same path.
-fn find_cycle<'a>(children: &BTreeMap<&'a str, Vec<&'a str>>) -> Option<Vec<&'a str>> {
-    fn visit<'a>(
-        node: &'a str,
-        children: &BTreeMap<&'a str, Vec<&'a str>>,
-        done: &mut HashSet<&'a str>,
-        stack: &mut Vec<&'a str>,
-    ) -> Option<Vec<&'a str>> {
-        if let Some(start) = stack.iter().position(|&active| active == node) {
-            let mut cycle = stack[start..].to_vec();
-            cycle.push(node);
-            return Some(cycle);
-        }
-        if done.contains(node) {
-            return None;
-        }
-        stack.push(node);
-        for &child in children.get(node).into_iter().flatten() {
-            if let Some(cycle) = visit(child, children, done, stack) {
-                return Some(cycle);
-            }
-        }
-        stack.pop();
-        done.insert(node);
-        None
-    }
-
-    let mut done = HashSet::new();
-    let mut stack = Vec::new();
-    children
-        .keys()
-        .find_map(|&node| visit(node, children, &mut done, &mut stack))
 }
 
 pub(crate) enum RerecordAction<'a> {

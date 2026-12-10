@@ -382,7 +382,7 @@ fn refuses_cycles_before_recording_or_running() {
     let error = repo.record("paper/c.csv", &["paper/a.csv"]).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "provenance dependency cycle detected: paper/a.csv -> paper/c.csv -> paper/b.csv -> paper/a.csv"
+        "provenance dependency cycle detected: paper/c.csv -> paper/b.csv -> paper/a.csv -> paper/c.csv"
     );
 
     let marker = repo.root().join("marker");

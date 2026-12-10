@@ -55,11 +55,8 @@ pub(crate) struct Issue {
 /// An output path relative to the subtree. Loading the lockfile checks that
 /// every output is inside it.
 fn local(prefix: &RelPath, repo: &RelPath) -> String {
-    repo.as_str()
-        .strip_prefix(prefix.as_str())
-        .and_then(|rest| rest.strip_prefix('/'))
-        .unwrap_or(repo.as_str())
-        .to_owned()
+    repo.strip_prefix(prefix)
+        .map_or_else(|| repo.to_string(), String::from)
 }
 
 impl Report {
@@ -169,6 +166,7 @@ fn reason_text(reason: &Reason) -> String {
         Reason::UpstreamDrifted { path } => format!("{path} (drifted)"),
         Reason::UpstreamTainted { path } => format!("{path} (tainted)"),
         Reason::ValueChanged { name } => format!("value {name} (changed)"),
+        reason => reason.to_string(),
     }
 }
 

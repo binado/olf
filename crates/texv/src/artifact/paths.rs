@@ -11,18 +11,14 @@ use selo::RelPath;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ArtifactPath {
     repo: RelPath,
-    local_start: usize,
+    local: RelPath,
 }
 
 impl ArtifactPath {
     /// The output at `repo`, or `None` if it is not inside `prefix`.
     pub(crate) fn new(prefix: &RelPath, repo: RelPath) -> Option<Self> {
-        let local = repo
-            .as_str()
-            .strip_prefix(prefix.as_str())?
-            .strip_prefix('/')?;
-        let local_start = repo.as_str().len() - local.len();
-        Some(Self { repo, local_start })
+        let local = repo.strip_prefix(prefix)?;
+        Some(Self { repo, local })
     }
 
     /// The path relative to the repository root, as keyed in the lockfile.
@@ -32,7 +28,7 @@ impl ArtifactPath {
 
     /// The path relative to the subtree, as shown to users.
     pub(crate) fn local(&self) -> &str {
-        &self.repo.as_str()[self.local_start..]
+        self.local.as_str()
     }
 }
 
@@ -187,8 +183,10 @@ impl<'a> Resolver<'a> {
             let direct = normalize_lexical(input)
                 .ok()
                 .and_then(|normalized| RelPath::try_from(normalized.as_path()).ok())
-                .and_then(|local| RelPath::new(format!("{}/{local}", self.prefix)).ok())
-                .and_then(|repo| ArtifactPath::new(self.prefix, repo));
+                .map(|local| ArtifactPath {
+                    repo: self.prefix.join(&local),
+                    local,
+                });
             if let Some(direct) = direct.filter(|direct| is_recorded(direct.repo())) {
                 return Ok(direct);
             }
