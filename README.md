@@ -317,7 +317,8 @@ the next sync treats as the previous publication. It is written with
 `texv artifact` tracks generated LaTeX artifacts (such as figures or tables) in a
 machine-managed `<prefix>/texv.lock` file so you can tell which commit produced
 them and whether any inputs have changed. Because `texv.lock` lives inside the
-subtree, it syncs to the upstream repository alongside your paper files.
+subtree, it syncs to the upstream repository alongside your paper files. The
+lockfile is read and written with the [selo] crate.
 
 ```sh
 texv artifact record paper/figures/loss.pdf --source scripts/plot_loss.py --source data/final.csv
@@ -326,11 +327,13 @@ texv artifact check
 texv artifact check --json --strict
 texv artifact remove paper/figures/loss.pdf
 texv artifact remove --prune
+texv artifact migrate
 ```
 
 - `record` hashes each artifact under `<prefix>` and each `--source` file
-  (including gitignored data files), and records `HEAD`, `dirty`, and the UTC
-  timestamp in `<prefix>/texv.lock`.
+  (including gitignored data files), and records `HEAD`, whether the worktree
+  was dirty, and the UTC timestamp in `<prefix>/texv.lock`. Sources can live
+  anywhere in the repository outside `.git`.
 - `run` executes the command in your current working directory, verifies all
   `--out` files exist, and records them with the executed command string. If the
   command fails, `texv.lock` is left untouched.
@@ -339,19 +342,62 @@ texv artifact remove --prune
   `--source` to update dependencies or `--force` to drop them.
 - `check` builds the artifact provenance DAG across tracked artifacts and their
   sources, rejecting dependency cycles and propagating upstream staleness,
-  drift, or dirty builds through chained artifacts. It classifies each entry as
+  drift, or taint through chained artifacts. It classifies each entry as
   `fresh`, `stale` (a source changed, is missing, or an upstream artifact is
   `stale`/`drifted`), `drifted` (the artifact on disk no longer matches
-  `texv.lock`), `dirty` (recorded when the workspace or a source had uncommitted
-  changes, or derived from a `dirty` upstream artifact), or `missing`, and
-  reports a deterministic topological `rebuild-order` when chained artifacts
-  need regeneration. `--strict` exits with status `1` if any artifact is not
-  `fresh`.
+  `texv.lock`), `tainted` (recorded when the workspace or a source had
+  uncommitted changes, or derived from a `tainted` upstream artifact), or
+  `missing`, and reports a deterministic topological `rebuild-order` when
+  chained artifacts need regeneration. `--strict` exits with status `1` if any
+  artifact is not `fresh`.
+- `check --json` prints the counts (`total`, `fresh`, `stale`, `drifted`,
+  `tainted`, `missing`), `rebuild_order`, `rebuild_dependencies` (whether the
+  artifacts to rebuild depend on one another), and one entry per artifact with
+  its `path` relative to the subtree, `status`, `digest`, `git_rev`, `dirty`,
+  `generated_at`, optional `command` and `note`, and `reasons`. Each reason has
+  a `reason` key (`source_modified`, `source_missing`, `upstream_stale`,
+  `upstream_drifted`, or `upstream_tainted`) and the repository-relative
+  `path` of the source.
 - `texv artifact` works both in configured projects (respecting `--project` and
   `--prefix`) and in standalone Git repositories without `texv.toml`.
 - When `<prefix>/texv.lock` exists, `texv status` / `texv status --json`
   summarizes artifact states, and `texv sync --push` prints a non-blocking
   warning if any tracked artifacts are not `fresh`.
+
+### Lockfile format
+
+`texv.lock` has one table per artifact, keyed by its path relative to the
+repository root. Digests are written as `sha256:<hex>`, and texv's own fields
+live in the `meta` table:
+
+```toml
+# Managed by texv; do not edit by hand.
+version = 1
+
+[outputs."paper/figures/loss.pdf"]
+digest = "sha256:5d41402abc4b2a76b9719d911017c592ae2f45ab0bf8d1bbd55f4cb4f8e9a3b7"
+generated_at = "2026-12-09T14:30:00Z"
+
+[outputs."paper/figures/loss.pdf".sources]
+"scripts/plot_loss.py" = "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+
+[outputs."paper/figures/loss.pdf".meta]
+git_rev = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+dirty = false
+command = "python scripts/plot_loss.py"
+```
+
+### Migrating from texv 0.4
+
+texv 0.4 and earlier wrote `texv.lock` as a list of `[[artifact]]` tables with
+paths relative to the subtree. Other `texv artifact` commands, `texv status`,
+`texv sync --dry-run`, and `texv sync --push` (before publishing) refuse such
+a lockfile and ask you to run `texv artifact migrate` (with the same
+`--project` or `--prefix`), which rewrites it in place in the current format. Recorded hashes, timestamps,
+revisions, commands, and notes are kept, so artifacts that were fresh stay
+fresh. Commit the migrated `texv.lock`.
+
+[selo]: https://crates.io/crates/selo
 
 ## Exit codes
 

@@ -1,7 +1,5 @@
-use texv_artifact::ArtifactStore;
-
 use crate::{
-    artifact::{issue_summary, report_json, report_text},
+    artifact::{Artifacts, issue_summary, report_json, report_text},
     error::ExitError,
 };
 
@@ -25,13 +23,13 @@ impl Check {
         self.prefix.as_deref()
     }
 
-    pub(super) fn run(&self, store: &ArtifactStore<'_>) -> Result<(), ExitError> {
+    pub(super) fn run(&self, artifacts: &Artifacts) -> Result<(), ExitError> {
         let Self { json, strict, .. } = *self;
-        let Some(report) = store.check()? else {
+        let Some(report) = artifacts.check()? else {
             if json {
-                println!("{}", report_json(&store.empty_report())?);
+                println!("{}", report_json(&artifacts.empty_report())?);
             } else {
-                println!("no artifacts recorded in {}", store.lockfile_path());
+                println!("no artifacts recorded in {}", artifacts.lockfile());
             }
             return Ok(());
         };
@@ -43,7 +41,7 @@ impl Check {
         if strict && report.has_issues() {
             return Err(ExitError::new(
                 1,
-                format!("artifact check failed ({})", issue_summary(&report)),
+                format!("artifact check failed ({})", issue_summary(&report.counts)),
             ));
         }
         Ok(())

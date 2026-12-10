@@ -2765,14 +2765,46 @@ fn artifact_record_check_strict_and_remove_in_standalone_repo() {
             "main figure",
         ],
     ));
-    assert!(workspace.join("paper/texv.lock").exists());
+    let lock = fs::read_to_string(workspace.join("paper/texv.lock")).unwrap();
+    assert!(
+        lock.starts_with("# Managed by texv; do not edit by hand.\nversion = 1\n"),
+        "{lock}"
+    );
+    assert!(
+        lock.contains("[outputs.\"paper/figures/loss.pdf\"]\n"),
+        "{lock}"
+    );
+    assert!(lock.contains("digest = \"sha256:"), "{lock}");
+    assert!(
+        lock.contains(
+            "[outputs.\"paper/figures/loss.pdf\".sources]\n\"scripts/plot.py\" = \"sha256:"
+        ),
+        "{lock}"
+    );
+    assert!(
+        lock.contains("[outputs.\"paper/figures/loss.pdf\".meta]\n"),
+        "{lock}"
+    );
+    assert!(lock.contains("note = \"main figure\""), "{lock}");
 
     let check = texv(workspace, &["artifact", "check", "--strict", "--json"]);
     success(&check);
     let report: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
     assert_eq!(report["total"].as_u64(), Some(1));
     assert_eq!(report["fresh"].as_u64(), Some(1));
+    assert_eq!(report["tainted"].as_u64(), Some(0));
+    assert_eq!(report["rebuild_dependencies"].as_bool(), Some(false));
+    assert_eq!(
+        report["entries"][0]["path"].as_str(),
+        Some("figures/loss.pdf")
+    );
     assert_eq!(report["entries"][0]["status"].as_str(), Some("fresh"));
+    assert!(
+        report["entries"][0]["digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
     assert_eq!(report["entries"][0]["dirty"].as_bool(), Some(false));
     assert_eq!(report["entries"][0]["note"].as_str(), Some("main figure"));
 
@@ -2784,8 +2816,15 @@ fn artifact_record_check_strict_and_remove_in_standalone_repo() {
     assert_eq!(stale_json["stale"].as_u64(), Some(1));
     assert_eq!(stale_json["entries"][0]["status"].as_str(), Some("stale"));
     assert_eq!(
-        stale_json["entries"][0]["changed_sources"][0]["reason"].as_str(),
-        Some("modified")
+        stale_json["entries"][0]["reasons"],
+        serde_json::json!([{"reason": "source_modified", "path": "scripts/plot.py"}])
+    );
+    let stale_text = texv(workspace, &["artifact", "check"]);
+    success(&stale_text);
+    assert!(
+        stdout(&stale_text).contains("[sources: scripts/plot.py (modified)]"),
+        "{}",
+        stdout(&stale_text)
     );
 
     // Modify artifact -> drifted.
@@ -2934,8 +2973,16 @@ fn artifact_run_and_dirty_semantics() {
     let dirty_check = texv(workspace, &["artifact", "check", "--json"]);
     success(&dirty_check);
     let dirty_json: serde_json::Value = serde_json::from_slice(&dirty_check.stdout).unwrap();
-    assert_eq!(dirty_json["entries"][0]["status"].as_str(), Some("dirty"));
+    assert_eq!(dirty_json["tainted"].as_u64(), Some(1));
+    assert_eq!(dirty_json["entries"][0]["status"].as_str(), Some("tainted"));
     assert_eq!(dirty_json["entries"][0]["dirty"].as_bool(), Some(true));
+    let dirty_text = texv(workspace, &["artifact", "check"]);
+    assert!(
+        stdout(&dirty_text).contains("tainted\tfigures/out.txt (rev "),
+        "{}",
+        stdout(&dirty_text)
+    );
+    assert!(stdout(&dirty_text).contains(", dirty-built)"));
 }
 
 #[test]
@@ -3088,10 +3135,10 @@ fn artifact_provenance_dag_propagates_staleness_and_rejects_cycles() {
         .unwrap();
     assert_eq!(plot["status"].as_str(), Some("stale"));
     assert_eq!(
-        plot["changed_sources"][0]["path"].as_str(),
-        Some("paper/z_summary.csv")
+        plot["reasons"],
+        serde_json::json!([{"reason": "upstream_stale", "path": "paper/z_summary.csv"}])
     );
-    assert_eq!(plot["changed_sources"][0]["reason"].as_str(), Some("stale"));
+    assert_eq!(stale_json["rebuild_dependencies"].as_bool(), Some(true));
 
     let stale_text = texv(workspace, &["artifact", "check"]);
     success(&stale_text);
@@ -3145,4 +3192,104 @@ fn artifact_provenance_dag_propagates_staleness_and_rejects_cycles() {
     assert!(!run_cycle.status.success());
     assert!(stderr(&run_cycle).contains("provenance dependency cycle detected"));
     assert!(!marker.exists());
+}
+
+#[test]
+fn artifact_migrate_converts_legacy_lockfiles_that_other_commands_refuse() {
+    let temp = TempDir::new().unwrap();
+    let workspace = temp.path();
+    git(workspace, &["init", "-b", "main"]);
+    fs::create_dir_all(workspace.join("paper/figures")).unwrap();
+    fs::create_dir_all(workspace.join("scripts")).unwrap();
+    commit(workspace, "scripts/plot.py", "print(1)");
+    commit(workspace, "paper/figures/loss.pdf", "pdf-v1");
+    success(&texv(
+        workspace,
+        &[
+            "artifact",
+            "record",
+            "paper/figures/loss.pdf",
+            "--source",
+            "scripts/plot.py",
+        ],
+    ));
+    let current = fs::read_to_string(workspace.join("paper/texv.lock")).unwrap();
+    let digest = |key: &str| {
+        let start = current.find(key).unwrap() + key.len();
+        current[start..start + 64].to_owned()
+    };
+    let legacy = format!(
+        "\
+# Managed by texv; do not edit by hand.
+version = 1
+
+[[artifact]]
+path = \"figures/loss.pdf\"
+sha256 = \"{}\"
+git_rev = \"{}\"
+dirty = false
+generated_at = \"2026-12-09T14:30:00Z\"
+
+[[artifact.sources]]
+path = \"scripts/plot.py\"
+sha256 = \"{}\"
+",
+        digest("digest = \"sha256:"),
+        git(workspace, &["rev-parse", "HEAD"]),
+        digest("\"scripts/plot.py\" = \"sha256:"),
+    );
+    fs::write(workspace.join("paper/texv.lock"), &legacy).unwrap();
+
+    for args in [
+        &["artifact", "check"][..],
+        &["artifact", "remove", "--prune"][..],
+        &["artifact", "record", "paper/figures/loss.pdf", "--force"][..],
+        &[
+            "artifact",
+            "run",
+            "--out",
+            "paper/figures/loss.pdf",
+            "--",
+            "touch",
+            "run_marker",
+        ][..],
+    ] {
+        let refused = texv(workspace, args);
+        assert!(!refused.status.success(), "{args:?}");
+        assert!(
+            stderr(&refused).contains(
+                "paper/texv.lock uses the lockfile format of texv 0.4 and earlier; run `texv artifact migrate` to convert it"
+            ),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    assert!(!workspace.join("run_marker").exists());
+    assert_eq!(
+        fs::read_to_string(workspace.join("paper/texv.lock")).unwrap(),
+        legacy
+    );
+
+    let migrated = texv(workspace, &["artifact", "migrate"]);
+    success(&migrated);
+    assert_eq!(stdout(&migrated), "migrated paper/texv.lock (1 artifact)\n");
+    let lock = fs::read_to_string(workspace.join("paper/texv.lock")).unwrap();
+    assert!(
+        lock.contains("[outputs.\"paper/figures/loss.pdf\"]\n"),
+        "{lock}"
+    );
+    assert!(
+        lock.contains("generated_at = \"2026-12-09T14:30:00Z\"\n"),
+        "{lock}"
+    );
+    let check = texv(workspace, &["artifact", "check", "--strict"]);
+    success(&check);
+    assert!(stdout(&check).contains("fresh\tfigures/loss.pdf"));
+
+    let again = texv(workspace, &["artifact", "migrate"]);
+    success(&again);
+    assert_eq!(
+        stdout(&again),
+        "paper/texv.lock already uses the current format\n"
+    );
 }

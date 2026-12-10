@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use crate::artifact::Artifacts;
 use anyhow::{Result, ensure};
-use texv_artifact::ArtifactStore;
 
 #[derive(clap::Args)]
 pub(super) struct Remove {
@@ -23,19 +23,19 @@ impl Remove {
         self.prefix.as_deref()
     }
 
-    pub(super) fn run(&self, store: &ArtifactStore<'_>, cwd: &Path, prefix: &str) -> Result<()> {
+    pub(super) fn run(&self, artifacts: &Artifacts, cwd: &Path) -> Result<()> {
         let Self { paths, prune, .. } = self;
         let prune = *prune;
         ensure!(
             !paths.is_empty() || prune,
             "pass at least one artifact path or --prune"
         );
-        if let Some(keys) = store.remove(cwd, paths, prune)? {
+        if let Some(keys) = artifacts.remove(cwd, paths, prune)? {
             for key in keys {
-                println!("removed {prefix}/{key}");
+                println!("removed {}", key.repo());
             }
         } else {
-            println!("no artifacts recorded in {}", store.lockfile_path());
+            println!("no artifacts recorded in {}", artifacts.lockfile());
         }
         Ok(())
     }
