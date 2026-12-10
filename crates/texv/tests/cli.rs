@@ -2765,14 +2765,46 @@ fn artifact_record_check_strict_and_remove_in_standalone_repo() {
             "main figure",
         ],
     ));
-    assert!(workspace.join("paper/texv.lock").exists());
+    let lock = fs::read_to_string(workspace.join("paper/texv.lock")).unwrap();
+    assert!(
+        lock.starts_with("# Managed by texv; do not edit by hand.\nversion = 1\n"),
+        "{lock}"
+    );
+    assert!(
+        lock.contains("[outputs.\"paper/figures/loss.pdf\"]\n"),
+        "{lock}"
+    );
+    assert!(lock.contains("digest = \"sha256:"), "{lock}");
+    assert!(
+        lock.contains(
+            "[outputs.\"paper/figures/loss.pdf\".sources]\n\"scripts/plot.py\" = \"sha256:"
+        ),
+        "{lock}"
+    );
+    assert!(
+        lock.contains("[outputs.\"paper/figures/loss.pdf\".meta]\n"),
+        "{lock}"
+    );
+    assert!(lock.contains("note = \"main figure\""), "{lock}");
 
     let check = texv(workspace, &["artifact", "check", "--strict", "--json"]);
     success(&check);
     let report: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
     assert_eq!(report["total"].as_u64(), Some(1));
     assert_eq!(report["fresh"].as_u64(), Some(1));
+    assert_eq!(report["tainted"].as_u64(), Some(0));
+    assert_eq!(report["rebuild_dependencies"].as_bool(), Some(false));
+    assert_eq!(
+        report["entries"][0]["path"].as_str(),
+        Some("figures/loss.pdf")
+    );
     assert_eq!(report["entries"][0]["status"].as_str(), Some("fresh"));
+    assert!(
+        report["entries"][0]["digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
     assert_eq!(report["entries"][0]["dirty"].as_bool(), Some(false));
     assert_eq!(report["entries"][0]["note"].as_str(), Some("main figure"));
 
@@ -2784,8 +2816,15 @@ fn artifact_record_check_strict_and_remove_in_standalone_repo() {
     assert_eq!(stale_json["stale"].as_u64(), Some(1));
     assert_eq!(stale_json["entries"][0]["status"].as_str(), Some("stale"));
     assert_eq!(
-        stale_json["entries"][0]["changed_sources"][0]["reason"].as_str(),
-        Some("modified")
+        stale_json["entries"][0]["reasons"],
+        serde_json::json!([{"reason": "source_modified", "path": "scripts/plot.py"}])
+    );
+    let stale_text = texv(workspace, &["artifact", "check"]);
+    success(&stale_text);
+    assert!(
+        stdout(&stale_text).contains("[sources: scripts/plot.py (modified)]"),
+        "{}",
+        stdout(&stale_text)
     );
 
     // Modify artifact -> drifted.
@@ -2934,8 +2973,16 @@ fn artifact_run_and_dirty_semantics() {
     let dirty_check = texv(workspace, &["artifact", "check", "--json"]);
     success(&dirty_check);
     let dirty_json: serde_json::Value = serde_json::from_slice(&dirty_check.stdout).unwrap();
-    assert_eq!(dirty_json["entries"][0]["status"].as_str(), Some("dirty"));
+    assert_eq!(dirty_json["tainted"].as_u64(), Some(1));
+    assert_eq!(dirty_json["entries"][0]["status"].as_str(), Some("tainted"));
     assert_eq!(dirty_json["entries"][0]["dirty"].as_bool(), Some(true));
+    let dirty_text = texv(workspace, &["artifact", "check"]);
+    assert!(
+        stdout(&dirty_text).contains("tainted\tfigures/out.txt (rev "),
+        "{}",
+        stdout(&dirty_text)
+    );
+    assert!(stdout(&dirty_text).contains(", dirty-built)"));
 }
 
 #[test]
@@ -3088,10 +3135,10 @@ fn artifact_provenance_dag_propagates_staleness_and_rejects_cycles() {
         .unwrap();
     assert_eq!(plot["status"].as_str(), Some("stale"));
     assert_eq!(
-        plot["changed_sources"][0]["path"].as_str(),
-        Some("paper/z_summary.csv")
+        plot["reasons"],
+        serde_json::json!([{"reason": "upstream_stale", "path": "paper/z_summary.csv"}])
     );
-    assert_eq!(plot["changed_sources"][0]["reason"].as_str(), Some("stale"));
+    assert_eq!(stale_json["rebuild_dependencies"].as_bool(), Some(true));
 
     let stale_text = texv(workspace, &["artifact", "check"]);
     success(&stale_text);

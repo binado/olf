@@ -24,10 +24,12 @@ pub(super) fn head_oid(root: &Path) -> Result<String> {
         .to_owned())
 }
 
+/// Whether the worktree has changes other than to `excluded` paths. Untracked
+/// files count only when they are among `sources`; ignored files never count.
 pub(super) fn workspace_dirty(
     root: &Path,
-    excluded_repo_paths: &HashSet<String>,
-    source_repo_paths: &[String],
+    excluded: &HashSet<&str>,
+    sources: &HashSet<&str>,
 ) -> Result<bool> {
     let output = Command::new("git")
         .current_dir(root)
@@ -46,13 +48,12 @@ pub(super) fn workspace_dirty(
         "could not inspect workspace status ({})",
         output.status
     );
-    let source_set: HashSet<&str> = source_repo_paths.iter().map(String::as_str).collect();
     let mut fields = output.stdout.split(|byte| *byte == 0);
     while let Some(chunk) = fields.next() {
         if chunk.is_empty() {
             continue;
         }
-        let entry = String::from_utf8(chunk.to_vec()).context("Git output must be UTF-8")?;
+        let entry = std::str::from_utf8(chunk).context("Git output must be UTF-8")?;
         if entry.len() < 4 {
             continue;
         }
@@ -70,13 +71,11 @@ pub(super) fn workspace_dirty(
             None
         };
 
-        if excluded_repo_paths.contains(path)
-            && orig_path.is_none_or(|orig| excluded_repo_paths.contains(orig))
-        {
+        if excluded.contains(path) && orig_path.is_none_or(|orig| excluded.contains(orig)) {
             continue;
         }
         if status == "??" {
-            if source_set.contains(path) {
+            if sources.contains(path) {
                 return Ok(true);
             }
         } else if status != "!!" {

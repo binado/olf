@@ -1,9 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use crate::artifact::{Artifacts, RecordOptions, RerecordAction, rerecord_error};
 use anyhow::{Result, ensure};
-use texv_artifact::{ArtifactStore, RecordOptions};
-
-use crate::artifact::{RerecordAction, rerecord_error};
 
 #[derive(clap::Args)]
 pub(super) struct Run {
@@ -39,7 +37,7 @@ impl Run {
 
     pub(super) fn run(
         &self,
-        store: &ArtifactStore<'_>,
+        artifacts: &Artifacts,
         cwd: &Path,
         project: Option<&str>,
         prefix: &str,
@@ -56,7 +54,7 @@ impl Run {
         if let Some(text) = note {
             ensure!(!text.trim().is_empty(), "--note must not be empty");
         }
-        let out_keys = store
+        let out_keys = artifacts
             .run(
                 cwd,
                 outs,
@@ -76,7 +74,7 @@ impl Run {
                 )
             })?;
         for key in out_keys {
-            println!("recorded {prefix}/{key}");
+            println!("recorded {}", key.repo());
         }
         Ok(())
     }

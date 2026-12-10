@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    artifact,
+    artifact::{self, Artifacts},
     error::ExitError,
     exclude,
     message::{self, Authorship},
@@ -382,7 +382,7 @@ impl Git {
         let staged_changes = self.diff_index_changed(true)?;
         let refusal =
             preview::sync_refusal(detached_head, unfinished.as_deref(), &conflict_markers);
-        let artifacts = artifact::store(&self.root, directory)
+        let artifacts = Artifacts::new(&self.root, directory)?
             .check()?
             .map(|report| report.summary());
         Ok(Preview {
@@ -1142,7 +1142,7 @@ impl Git {
     }
 
     fn warn_artifact_provenance(&self, directory: &str) -> Result<()> {
-        let Some(report) = artifact::store(&self.root, directory).check()? else {
+        let Some(report) = Artifacts::new(&self.root, directory)?.check()? else {
             return Ok(());
         };
         let summary = report.summary();
@@ -1153,7 +1153,7 @@ impl Git {
         eprintln!(
             "texv: warning: {} has non-fresh artifacts ({})",
             report.lockfile,
-            artifact::issue_summary(&report)
+            artifact::issue_summary(&report.counts)
         );
         for issue in summary.issues.iter().take(shown) {
             eprintln!("  {}\t{directory}/{}", issue.status, issue.path);

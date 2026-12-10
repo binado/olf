@@ -1,9 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
-use texv_artifact::ArtifactSummary;
-
-use crate::artifact::counts_line;
+use crate::artifact::{Summary, counts_line};
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct FileChange {
@@ -44,7 +42,7 @@ pub(crate) struct Preview {
     pub(crate) staged_changes: bool,
     pub(crate) refusal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) artifacts: Option<ArtifactSummary>,
+    pub(crate) artifacts: Option<Summary>,
 }
 
 /// Why `texv sync` would refuse before contacting the upstream. Staged changes are
@@ -175,7 +173,10 @@ impl Preview {
             &format!("refusal: {}", self.refusal.as_deref().unwrap_or("none")),
         );
         if let Some(artifacts) = &self.artifacts {
-            push_line(text, &format!("artifacts: {}", counts_line(artifacts)));
+            push_line(
+                text,
+                &format!("artifacts: {}", counts_line(&artifacts.counts)),
+            );
             for issue in &artifacts.issues {
                 push_line(text, &format!("  {}\t{}", issue.status, issue.path));
             }
