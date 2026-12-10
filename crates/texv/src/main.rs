@@ -276,7 +276,7 @@ fn run_artifact(
             sources,
             note,
             force,
-            cmd,
+            cmd: run_command,
             ..
         } => {
             run_and_record_artifacts(
@@ -288,7 +288,7 @@ fn run_artifact(
                 &sources,
                 note.as_deref(),
                 force,
-                &cmd,
+                &run_command,
             )?;
             Ok(())
         }
@@ -338,8 +338,8 @@ fn record_artifacts(
     note: Option<&str>,
     force: bool,
 ) -> Result<()> {
-    if let Some(cmd) = command {
-        ensure!(!cmd.trim().is_empty(), "--command must not be empty");
+    if let Some(text) = command {
+        ensure!(!text.trim().is_empty(), "--command must not be empty");
     }
     if let Some(text) = note {
         ensure!(!text.trim().is_empty(), "--note must not be empty");
@@ -398,7 +398,7 @@ fn run_and_record_artifacts(
     sources: &[PathBuf],
     note: Option<&str>,
     force: bool,
-    cmd: &[String],
+    command: &[String],
 ) -> Result<()> {
     if let Some(text) = note {
         ensure!(!text.trim().is_empty(), "--note must not be empty");
@@ -425,11 +425,11 @@ fn run_and_record_artifacts(
         force,
         project,
         prefix,
-        &RerecordAction::Run { note, cmd },
+        &RerecordAction::Run { note, cmd: command },
     )?;
     validate_proposed_dependencies(prefix, &lockfile, &out_keys, &source_keys)?;
 
-    let (program, args) = cmd.split_first().context("command must not be empty")?;
+    let (program, args) = command.split_first().context("command must not be empty")?;
     let status = Command::new(program)
         .args(args)
         .current_dir(cwd)
@@ -445,7 +445,7 @@ fn run_and_record_artifacts(
             verified_outs.push((rel, full));
         }
     }
-    let formatted_cmd = cmd
+    let formatted_cmd = command
         .iter()
         .map(|part| shell_word(part))
         .collect::<Vec<_>>()
