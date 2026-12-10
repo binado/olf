@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 
-use crate::{message::is_oid, shell_word};
+use crate::{message::is_oid, shell::shell_word};
 
 pub(crate) const LOCKFILE_NAME: &str = "texv.lock";
 const LOCKFILE_VERSION: u32 = 1;
