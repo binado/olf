@@ -1,3 +1,4 @@
+mod artifact;
 mod cli;
 mod config;
 mod exclude;
@@ -7,18 +8,24 @@ mod provider;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    fs,
+    env, fs,
     io::{ErrorKind, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
 };
 
 use std::fmt::Write as _;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::Parser;
 
-use cli::{Cli, Command as Action};
+use artifact::{
+    ArtifactEntry, ArtifactReport, Lockfile, RerecordAction, SourceEntry, check_artifacts,
+    check_rerecord_guard, hash_file_sha256, load_lockfile, lockfile_repo_path, now_utc,
+    resolve_artifact_path, resolve_remove_key, resolve_source_path, save_lockfile, upsert_entries,
+    validate_proposed_dependencies,
+};
+use cli::{ArtifactCommand, Cli, Command as Action};
 use config::ConfigFormat;
 use message::Authorship;
 use preview::{Preview, parse_merge_tree, parse_name_status, relative_to_prefix};
@@ -71,14 +78,26 @@ fn main() -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run(cli: Cli) -> Result<(), ExitError> {
     let root = repository_root()?;
-    let prefix = command_prefix(&cli.command);
-    let write_config = command_write_config(&cli.command);
     let mut git = Git {
         root,
         credential: None,
     };
+    if matches!(cli.command, Action::Artifact { .. }) {
+        reject_upstream_flags(&cli)?;
+    }
+    if let Action::Artifact { command } = cli.command {
+        let prefix = config::resolve_prefix(
+            &git.root,
+            cli.project.as_deref(),
+            artifact_prefix(&command).as_deref(),
+        )?;
+        return run_artifact(&git, cli.project.as_deref(), &prefix, command);
+    }
+    let prefix = command_prefix(&cli.command);
+    let write_config = command_write_config(&cli.command);
     let resolved = config::resolve(
         &git.root,
         config::Overrides {
@@ -176,6 +195,7 @@ fn run(cli: Cli) -> Result<(), ExitError> {
             git.status(&resolved.provider, &remote_ref, &resolved.prefix, json)?;
             Ok(())
         }
+        Action::Artifact { .. } => unreachable!("handled above"),
     }
 }
 
@@ -190,14 +210,366 @@ fn command_prefix(command: &Action) -> Option<String> {
         | Action::Status {
             prefix, directory, ..
         } => prefix.clone().or_else(|| directory.clone()),
+        Action::Artifact { command } => artifact_prefix(command),
     }
+}
+
+fn artifact_prefix(command: &ArtifactCommand) -> Option<String> {
+    match command {
+        ArtifactCommand::Record { prefix, .. }
+        | ArtifactCommand::Run { prefix, .. }
+        | ArtifactCommand::Check { prefix, .. }
+        | ArtifactCommand::Remove { prefix, .. } => prefix.clone(),
+    }
+}
+
+fn reject_upstream_flags(cli: &Cli) -> Result<()> {
+    ensure!(
+        cli.provider.is_none()
+            && cli.project_id.is_none()
+            && cli.remote.is_none()
+            && cli.url.is_none()
+            && cli.branch.is_none(),
+        "upstream flags (--provider, --project-id, --remote, --url, --branch) cannot be used with `texv artifact`"
+    );
+    Ok(())
 }
 
 fn command_write_config(command: &Action) -> Option<ConfigFormat> {
     match command {
         Action::Init { write_config, .. } => write_config.map(ConfigFormat::from),
-        Action::Sync { .. } | Action::Status { .. } => None,
+        Action::Sync { .. } | Action::Status { .. } | Action::Artifact { .. } => None,
     }
+}
+
+fn run_artifact(
+    git: &Git,
+    project: Option<&str>,
+    prefix: &str,
+    command: ArtifactCommand,
+) -> Result<(), ExitError> {
+    let cwd = env::current_dir().context("could not determine current working directory")?;
+    match command {
+        ArtifactCommand::Record {
+            paths,
+            sources,
+            command,
+            note,
+            force,
+            ..
+        } => {
+            record_artifacts(
+                git,
+                &cwd,
+                project,
+                prefix,
+                &paths,
+                &sources,
+                command.as_deref(),
+                note.as_deref(),
+                force,
+            )?;
+            Ok(())
+        }
+        ArtifactCommand::Run {
+            outs,
+            sources,
+            note,
+            force,
+            cmd: run_command,
+            ..
+        } => {
+            run_and_record_artifacts(
+                git,
+                &cwd,
+                project,
+                prefix,
+                &outs,
+                &sources,
+                note.as_deref(),
+                force,
+                &run_command,
+            )?;
+            Ok(())
+        }
+        ArtifactCommand::Check { json, strict, .. } => {
+            let report = check_artifacts(&git.root, prefix)?;
+            match report {
+                None => {
+                    if json {
+                        println!("{}", ArtifactReport::empty(prefix).to_json()?);
+                    } else {
+                        println!("no artifacts recorded in {}", lockfile_repo_path(prefix));
+                    }
+                    Ok(())
+                }
+                Some(report) => {
+                    if json {
+                        println!("{}", report.to_json()?);
+                    } else {
+                        println!("{}", report.to_text());
+                    }
+                    if strict && report.has_issues() {
+                        return Err(ExitError::new(
+                            1,
+                            format!("artifact check failed ({})", report.issue_summary()),
+                        ));
+                    }
+                    Ok(())
+                }
+            }
+        }
+        ArtifactCommand::Remove { paths, prune, .. } => {
+            remove_artifacts(git, &cwd, prefix, &paths, prune)?;
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_artifacts(
+    git: &Git,
+    cwd: &Path,
+    project: Option<&str>,
+    prefix: &str,
+    paths: &[PathBuf],
+    sources: &[PathBuf],
+    command: Option<&str>,
+    note: Option<&str>,
+    force: bool,
+) -> Result<()> {
+    if let Some(text) = command {
+        ensure!(!text.trim().is_empty(), "--command must not be empty");
+    }
+    if let Some(text) = note {
+        ensure!(!text.trim().is_empty(), "--note must not be empty");
+    }
+    let mut resolved_artifacts = Vec::with_capacity(paths.len());
+    let mut seen_artifacts = HashSet::new();
+    for path in paths {
+        let (rel, full) = resolve_artifact_path(&git.root, cwd, prefix, path, true)?;
+        if seen_artifacts.insert(rel.clone()) {
+            resolved_artifacts.push((rel, full));
+        }
+    }
+    let resolved_sources = resolve_unique_sources(&git.root, cwd, sources)?;
+    let mut lockfile = load_lockfile(&git.root, prefix)?.unwrap_or_else(Lockfile::empty);
+    let artifact_keys: Vec<String> = resolved_artifacts
+        .iter()
+        .map(|(rel, _)| rel.clone())
+        .collect();
+    let source_keys: Vec<String> = resolved_sources
+        .iter()
+        .map(|(rel, _)| rel.clone())
+        .collect();
+    check_rerecord_guard(
+        Some(&lockfile),
+        &artifact_keys,
+        !resolved_sources.is_empty(),
+        force,
+        project,
+        prefix,
+        &RerecordAction::Record { command, note },
+    )?;
+    validate_proposed_dependencies(prefix, &lockfile, &artifact_keys, &source_keys)?;
+    let entries = stamp_artifacts(
+        git,
+        prefix,
+        &resolved_artifacts,
+        &resolved_sources,
+        command,
+        note,
+    )?;
+    upsert_entries(&mut lockfile, entries);
+    save_lockfile(&git.root, prefix, &lockfile)?;
+    for key in artifact_keys {
+        println!("recorded {prefix}/{key}");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_and_record_artifacts(
+    git: &Git,
+    cwd: &Path,
+    project: Option<&str>,
+    prefix: &str,
+    outs: &[PathBuf],
+    sources: &[PathBuf],
+    note: Option<&str>,
+    force: bool,
+    command: &[String],
+) -> Result<()> {
+    if let Some(text) = note {
+        ensure!(!text.trim().is_empty(), "--note must not be empty");
+    }
+    let mut resolved_outs = Vec::with_capacity(outs.len());
+    let mut seen_outs = HashSet::new();
+    for out in outs {
+        let (rel, full) = resolve_artifact_path(&git.root, cwd, prefix, out, false)?;
+        if seen_outs.insert(rel.clone()) {
+            resolved_outs.push((rel, full));
+        }
+    }
+    let resolved_sources = resolve_unique_sources(&git.root, cwd, sources)?;
+    let mut lockfile = load_lockfile(&git.root, prefix)?.unwrap_or_else(Lockfile::empty);
+    let out_keys: Vec<String> = resolved_outs.iter().map(|(rel, _)| rel.clone()).collect();
+    let source_keys: Vec<String> = resolved_sources
+        .iter()
+        .map(|(rel, _)| rel.clone())
+        .collect();
+    check_rerecord_guard(
+        Some(&lockfile),
+        &out_keys,
+        !resolved_sources.is_empty(),
+        force,
+        project,
+        prefix,
+        &RerecordAction::Run { note, cmd: command },
+    )?;
+    validate_proposed_dependencies(prefix, &lockfile, &out_keys, &source_keys)?;
+
+    let (program, args) = command.split_first().context("command must not be empty")?;
+    let status = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .status()
+        .with_context(|| format!("could not run '{program}'"))?;
+    ensure!(status.success(), "command '{program}' failed ({status})");
+
+    let mut verified_outs = Vec::with_capacity(outs.len());
+    let mut seen_verified = HashSet::new();
+    for out in outs {
+        let (rel, full) = resolve_artifact_path(&git.root, cwd, prefix, out, true)?;
+        if seen_verified.insert(rel.clone()) {
+            verified_outs.push((rel, full));
+        }
+    }
+    let formatted_cmd = command
+        .iter()
+        .map(|part| shell_word(part))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let entries = stamp_artifacts(
+        git,
+        prefix,
+        &verified_outs,
+        &resolved_sources,
+        Some(&formatted_cmd),
+        note,
+    )?;
+    upsert_entries(&mut lockfile, entries);
+    save_lockfile(&git.root, prefix, &lockfile)?;
+    for key in out_keys {
+        println!("recorded {prefix}/{key}");
+    }
+    Ok(())
+}
+
+fn remove_artifacts(
+    git: &Git,
+    cwd: &Path,
+    prefix: &str,
+    paths: &[PathBuf],
+    prune: bool,
+) -> Result<()> {
+    ensure!(
+        !paths.is_empty() || prune,
+        "pass at least one artifact path or --prune"
+    );
+    let Some(mut lockfile) = load_lockfile(&git.root, prefix)? else {
+        if paths.is_empty() && prune {
+            println!("no artifacts recorded in {}", lockfile_repo_path(prefix));
+            return Ok(());
+        }
+        bail!("no lockfile found at {}", lockfile_repo_path(prefix));
+    };
+    let mut removed = Vec::new();
+    for path in paths {
+        let key = resolve_remove_key(&git.root, cwd, prefix, path, &lockfile)?;
+        let before = lockfile.artifact.len();
+        lockfile.artifact.retain(|entry| entry.path != key);
+        ensure!(
+            lockfile.artifact.len() < before,
+            "artifact '{key}' is not recorded in {}",
+            lockfile_repo_path(prefix)
+        );
+        removed.push(key);
+    }
+    if prune {
+        let mut pruned = Vec::new();
+        lockfile.artifact.retain(|entry| {
+            let exists = git.root.join(prefix).join(&entry.path).is_file();
+            if !exists {
+                pruned.push(entry.path.clone());
+            }
+            exists
+        });
+        removed.extend(pruned);
+    }
+    save_lockfile(&git.root, prefix, &lockfile)?;
+    for key in removed {
+        println!("removed {prefix}/{key}");
+    }
+    Ok(())
+}
+
+fn resolve_unique_sources(
+    root: &Path,
+    cwd: &Path,
+    sources: &[PathBuf],
+) -> Result<Vec<(String, PathBuf)>> {
+    let mut resolved = Vec::with_capacity(sources.len());
+    let mut seen = HashSet::new();
+    for source in sources {
+        let (rel, full) = resolve_source_path(root, cwd, source)?;
+        if seen.insert(rel.clone()) {
+            resolved.push((rel, full));
+        }
+    }
+    Ok(resolved)
+}
+
+fn stamp_artifacts(
+    git: &Git,
+    prefix: &str,
+    artifacts: &[(String, PathBuf)],
+    sources: &[(String, PathBuf)],
+    command: Option<&str>,
+    note: Option<&str>,
+) -> Result<Vec<ArtifactEntry>> {
+    let git_rev = git.head_oid()?;
+    let generated_at = now_utc()?;
+    let mut excluded_repo_paths: HashSet<String> = artifacts
+        .iter()
+        .map(|(rel, _)| format!("{prefix}/{rel}"))
+        .collect();
+    excluded_repo_paths.insert(lockfile_repo_path(prefix));
+    let source_repo_paths: Vec<String> = sources.iter().map(|(rel, _)| rel.clone()).collect();
+    let dirty = git.workspace_dirty_for_artifacts(&excluded_repo_paths, &source_repo_paths)?;
+
+    let mut source_entries = Vec::with_capacity(sources.len());
+    for (rel, full) in sources {
+        source_entries.push(SourceEntry {
+            path: rel.clone(),
+            sha256: hash_file_sha256(full)?,
+        });
+    }
+
+    let mut entries = Vec::with_capacity(artifacts.len());
+    for (rel, full) in artifacts {
+        entries.push(ArtifactEntry {
+            path: rel.clone(),
+            sha256: hash_file_sha256(full)?,
+            git_rev: git_rev.clone(),
+            dirty,
+            generated_at,
+            command: command.map(str::to_owned),
+            note: note.map(str::to_owned),
+            sources: source_entries.clone(),
+        });
+    }
+    Ok(entries)
 }
 
 fn repository_root() -> Result<PathBuf> {
@@ -533,6 +905,7 @@ impl Git {
         let staged_changes = self.diff_index_changed(true)?;
         let refusal =
             preview::sync_refusal(detached_head, unfinished.as_deref(), &conflict_markers);
+        let artifacts = check_artifacts(&self.root, directory)?.map(|report| report.summary());
         Ok(Preview {
             provider: provider.kind().as_str().to_owned(),
             target: provider.target_str().to_owned(),
@@ -552,6 +925,7 @@ impl Git {
             conflict_markers,
             staged_changes,
             refusal,
+            artifacts,
         })
     }
 
@@ -853,6 +1227,7 @@ impl Git {
         if tree == upstream_tree {
             return Ok(());
         }
+        self.warn_artifact_provenance(request.directory)?;
         let source = self.read(&["rev-parse", "HEAD"], "could not resolve HEAD")?;
         let (body, author) = self.publication_text(request, &source)?;
         let publication =
@@ -1289,6 +1664,99 @@ impl Git {
         }
     }
 
+    fn head_oid(&self) -> Result<String> {
+        self.read(
+            &["rev-parse", "--verify", "HEAD"],
+            "repository must have at least one commit before recording artifacts",
+        )
+    }
+
+    fn workspace_dirty_for_artifacts(
+        &self,
+        excluded_repo_paths: &HashSet<String>,
+        source_repo_paths: &[String],
+    ) -> Result<bool> {
+        let output = self
+            .command()
+            .args([
+                "-c",
+                "core.quotepath=false",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+            ])
+            .output()
+            .context("could not inspect workspace status")?;
+        ensure!(
+            output.status.success(),
+            "could not inspect workspace status ({})",
+            output.status
+        );
+        let source_set: HashSet<&str> = source_repo_paths.iter().map(String::as_str).collect();
+        let mut fields = output.stdout.split(|byte| *byte == 0);
+        while let Some(chunk) = fields.next() {
+            if chunk.is_empty() {
+                continue;
+            }
+            let entry = String::from_utf8(chunk.to_vec()).context("Git output must be UTF-8")?;
+            if entry.len() < 4 {
+                continue;
+            }
+            let status = &entry[..2];
+            let path = &entry[3..];
+            let is_rename_or_copy = matches!(
+                (status.as_bytes()[0], status.as_bytes()[1]),
+                (b'R' | b'C', _) | (_, b'R' | b'C')
+            );
+            let orig_path = if is_rename_or_copy {
+                fields
+                    .next()
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            } else {
+                None
+            };
+
+            if excluded_repo_paths.contains(path)
+                && orig_path.is_none_or(|orig| excluded_repo_paths.contains(orig))
+            {
+                continue;
+            }
+            if status == "??" {
+                if source_set.contains(path) {
+                    return Ok(true);
+                }
+            } else if status != "!!" {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn warn_artifact_provenance(&self, directory: &str) -> Result<()> {
+        let Some(report) = check_artifacts(&self.root, directory)? else {
+            return Ok(());
+        };
+        let summary = report.summary();
+        if summary.issues.is_empty() {
+            return Ok(());
+        }
+        let shown = summary.issues.len().min(20);
+        eprintln!(
+            "texv: warning: {} has non-fresh artifacts ({})",
+            report.lockfile,
+            report.issue_summary()
+        );
+        for issue in summary.issues.iter().take(shown) {
+            eprintln!("  {}\t{directory}/{}", issue.status, issue.path);
+        }
+        if summary.issues.len() > shown {
+            eprintln!("  and {} more", summary.issues.len() - shown);
+        }
+        eprintln!("hint: run `texv artifact check` to inspect provenance details");
+        Ok(())
+    }
+
     fn head_is_detached(&self) -> Result<bool> {
         let output = self
             .command()
@@ -1383,7 +1851,7 @@ fn sync_invocation(directory: &str, push: bool) -> String {
     command
 }
 
-fn shell_word(value: &str) -> String {
+pub(crate) fn shell_word(value: &str) -> String {
     if value.bytes().all(|byte| {
         byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b',')
     }) {

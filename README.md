@@ -312,6 +312,47 @@ the next sync treats as the previous publication. It is written with
 `git commit-tree`, so a commit-msg hook or commit signing failure cannot leave
 `MERGE_HEAD` behind.
 
+## Artifact provenance
+
+`texv artifact` tracks generated LaTeX artifacts (such as figures or tables) in a
+machine-managed `<prefix>/texv.lock` file so you can tell which commit produced
+them and whether any inputs have changed. Because `texv.lock` lives inside the
+subtree, it syncs to the upstream repository alongside your paper files.
+
+```sh
+texv artifact record paper/figures/loss.pdf --source scripts/plot_loss.py --source data/final.csv
+texv artifact run --out paper/figures/loss.pdf --source scripts/plot_loss.py -- python scripts/plot_loss.py
+texv artifact check
+texv artifact check --json --strict
+texv artifact remove paper/figures/loss.pdf
+texv artifact remove --prune
+```
+
+- `record` hashes each artifact under `<prefix>` and each `--source` file
+  (including gitignored data files), and records `HEAD`, `dirty`, and the UTC
+  timestamp in `<prefix>/texv.lock`.
+- `run` executes the command in your current working directory, verifies all
+  `--out` files exist, and records them with the executed command string. If the
+  command fails, `texv.lock` is left untouched.
+- If you re-record or re-run an artifact that already tracks sources without
+  passing `--source`, texv refuses with a copy-pasteable command hint. Pass
+  `--source` to update dependencies or `--force` to drop them.
+- `check` builds the artifact provenance DAG across tracked artifacts and their
+  sources, rejecting dependency cycles and propagating upstream staleness,
+  drift, or dirty builds through chained artifacts. It classifies each entry as
+  `fresh`, `stale` (a source changed, is missing, or an upstream artifact is
+  `stale`/`drifted`), `drifted` (the artifact on disk no longer matches
+  `texv.lock`), `dirty` (recorded when the workspace or a source had uncommitted
+  changes, or derived from a `dirty` upstream artifact), or `missing`, and
+  reports a deterministic topological `rebuild-order` when chained artifacts
+  need regeneration. `--strict` exits with status `1` if any artifact is not
+  `fresh`.
+- `texv artifact` works both in configured projects (respecting `--project` and
+  `--prefix`) and in standalone Git repositories without `texv.toml`.
+- When `<prefix>/texv.lock` exists, `texv status` / `texv status --json`
+  summarizes artifact states, and `texv sync --push` prints a non-blocking
+  warning if any tracked artifacts are not `fresh`.
+
 ## Exit codes
 
 | Code | Meaning |

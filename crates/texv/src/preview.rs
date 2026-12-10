@@ -1,6 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
+use crate::artifact::ArtifactSummary;
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct FileChange {
     pub(crate) status: String,
@@ -39,6 +41,8 @@ pub(crate) struct Preview {
     pub(crate) conflict_markers: Vec<String>,
     pub(crate) staged_changes: bool,
     pub(crate) refusal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) artifacts: Option<ArtifactSummary>,
 }
 
 /// Why `texv sync` would refuse before contacting the upstream. Staged changes are
@@ -168,6 +172,12 @@ impl Preview {
             text,
             &format!("refusal: {}", self.refusal.as_deref().unwrap_or("none")),
         );
+        if let Some(artifacts) = &self.artifacts {
+            push_line(text, &format!("artifacts: {}", artifacts.counts_line()));
+            for issue in &artifacts.issues {
+                push_line(text, &format!("  {}\t{}", issue.status, issue.path));
+            }
+        }
     }
 
     fn push_action(&self, push: bool) -> &'static str {
@@ -341,6 +351,7 @@ mod tests {
             conflict_markers: Vec::new(),
             staged_changes: false,
             refusal: None,
+            artifacts: None,
         }
     }
 
